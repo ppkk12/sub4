@@ -1,0 +1,13 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// Depthwise causal conv + SiLU. x points at the first *new* row; (K-1)*dil history rows sit right before it.
+layout(push_constant) uniform PC { uint x, y, wo, ch, k, dil, n; } pc;
+void main() {
+  const uint i = gl_GlobalInvocationID.x;
+  if (i >= pc.n) return;
+  const uint c = i % pc.ch;
+  float v = 0.0;
+  for (uint j = 0u; j < pc.k; ++j) v += wf[pc.wo + c * pc.k + j] * a[pc.x + i - (pc.k - 1u - j) * pc.dil * pc.ch];
+  a[pc.y + i] = silu(v);
+}

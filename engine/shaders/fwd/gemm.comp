@@ -1,0 +1,95 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// Fused quantized GEMM: y[t] = W x[idx[t]], one workgroup column (WorkGroupID.y) per token.
+// A subgroup owns ROWS rows. Each lane streams small units (4 - 16 values, about one weight word), expands the
+// codes in registers right before the multiply-add, and one subgroupAdd finishes a row. Units are kept small on
+// purpose: a lane that holds 32 values of x overflows the register file at subgroup size 32 and spills.
+// x is read straight from the storage buffer: a shared-memory copy limits how many workgroups fit on the GPU at
+// once and made this kernel up to 4x slower.
+// C1 = 1: team mode for matrices with few rows. All subgroups of a workgroup split the columns of the same ROWS
+// rows and add their partial sums through a tiny shared array; otherwise each subgroup has rows of its own.
+// C2 = weight type: 0 F32, 1 Q4_0, 2 Q3_0, 3 IQ2_P (also TQ1_8, repacked), 4 Q8_0, C3 = ROWS.
+// Weight layouts (SoA, built by cpu::to_gpu):
+//   Q4_0 [4 words/block, value i at nibble i][f16 d x blocks]   Q3_0 [3 words/block LE stream][f16 d]
+//   IQ2_P [palette f32x4][codes][subscales][f16 d]   Q8_0 [8 words/block, signed bytes][f16 d]
+layout(constant_id = 3) const uint ROWS = 4u;
+layout(push_constant) uniform PC { uint wo, xo, yo, rows, cols, xs, ys, list; } pc;
+layout(std430, binding = 0) readonly buffer W4 { vec4 w4[]; };
+const bool TEAM = C1 != 0u;
+shared float part[TEAM ? gl_WorkGroupSize.x * ROWS : 1u];
+const uint UV = C2 == 0u ? 1u : C2 == 3u ? 4u : 2u;  // vec4s of x per unit
+
+float half_at(uint base, uint i) { const vec2 v = unpackHalf2x16(w[base + (i >> 1)]); return (i & 1u) != 0u ? v.y : v.x; }
+float pv(uint q, vec4 p) { return (q & 2u) != 0u ? ((q & 1u) != 0u ? p.w : p.z) : ((q & 1u) != 0u ? p.y : p.x); }
+
+// unit u (counted over the whole matrix) times its slice of x; nb = number of 32-value blocks
+float unit(uint u, vec4 x0, vec4 x1, vec4 x2, vec4 x3, uint nb, vec4 pal) {
+  if (C2 == 0u) return dot(w4[(pc.wo >> 2) + u], x0);
+  if (C2 == 1u) {
+    const uint c = w[pc.wo + u];
+    return (dot(vec4(uvec4(c, c >> 4, c >> 8, c >> 12) & 15u) - 8.0, x0) +
+            dot(vec4(uvec4(c >> 16, c >> 20, c >> 24, c >> 28) & 15u) - 8.0, x1)) * half_at(pc.wo + nb * 4u, u >> 2);
+  }
+  if (C2 == 2u) {  // eight 3-bit values = 24 bits, possibly across two words
+    const uint bit = (u & 3u) * 24u, o = pc.wo + (u >> 2) * 3u + (bit >> 5), sh = bit & 31u;
+    uint c = w[o] >> sh;
+    if (sh > 8u) c |= w[o + 1u] << (32u - sh);
+    return (dot(vec4(uvec4(c, c >> 3, c >> 6, c >> 9) & 7u) - 4.0, x0) +
+            dot(vec4(uvec4(c >> 12, c >> 15, c >> 18, c >> 21) & 7u) - 4.0, x1)) * half_at(pc.wo + nb * 3u, u >> 2);
+  }
+  if (C2 == 4u) {
+    const ivec2 c = ivec2(w[pc.wo + u * 2u], w[pc.wo + u * 2u + 1u]);
+    return (dot(vec4(ivec4(c.x << 24, c.x << 16, c.x << 8, c.x) >> 24), x0) +
+            dot(vec4(ivec4(c.y << 24, c.y << 16, c.y << 8, c.y) >> 24), x1)) * half_at(pc.wo + nb * 8u, u >> 2);
+  }
+  const uint co = pc.wo + 4u, so = co + nb * 2u, dO = so + (nb >> 3), c = w[co + u], b = u >> 1;
+  const float r = dot(vec4(pv(c, pal), pv(c >> 2, pal), pv(c >> 4, pal), pv(c >> 6, pal)), x0)
+                + dot(vec4(pv(c >> 8, pal), pv(c >> 10, pal), pv(c >> 12, pal), pv(c >> 14, pal)), x1)
+                + dot(vec4(pv(c >> 16, pal), pv(c >> 18, pal), pv(c >> 20, pal), pv(c >> 22, pal)), x2)
+                + dot(vec4(pv(c >> 24, pal), pv(c >> 26, pal), pv(c >> 28, pal), pv(c >> 30, pal)), x3);
+  const uint sub = (w[so + (b >> 3)] >> ((b & 7u) * 4u)) & 15u;
+  return r * half_at(dO, b >> 3) * float(sub + 1u) * (1.0 / 16.0);
+}
+
+void main() {
+  const uint t = gl_WorkGroupID.y;
+  const uint src = pc.list == NONE ? t : h[pc.list + t];
+  const uint xb = (pc.xo + src * pc.xs) >> 2, yb = pc.yo + t * pc.ys;
+  const uint nv = pc.cols >> 2, nu = nv / UV, nb = (pc.cols >> 5) * pc.rows;
+  vec4 pal = vec4(0.0);
+  if (C2 == 3u) pal = vec4(wf[pc.wo], wf[pc.wo + 1u], wf[pc.wo + 2u], wf[pc.wo + 3u]);
+  const uint teams = TEAM ? 1u : gl_NumSubgroups, stride = gl_NumWorkGroups.x * teams * ROWS;
+  const uint lanes = TEAM ? gl_NumSubgroups * gl_SubgroupSize : gl_SubgroupSize;
+  const uint lane = TEAM ? gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID : gl_SubgroupInvocationID;
+  for (uint row0 = (gl_WorkGroupID.x * teams + (TEAM ? 0u : gl_SubgroupID)) * ROWS; row0 < pc.rows; row0 += stride) {
+    float acc[ROWS];
+    [[unroll]] for (uint r = 0u; r < ROWS; ++r) acc[r] = 0.0;
+    for (uint c = lane; c < nu; c += lanes) {
+      const vec4 x0 = a4[xb + c * UV];
+      const vec4 x1 = UV > 1u ? a4[xb + c * UV + 1u] : vec4(0.0);
+      const vec4 x2 = UV > 2u ? a4[xb + c * UV + 2u] : vec4(0.0);
+      const vec4 x3 = UV > 2u ? a4[xb + c * UV + 3u] : vec4(0.0);
+      [[unroll]] for (uint r = 0u; r < ROWS; ++r)
+        if (row0 + r < pc.rows) acc[r] += unit((row0 + r) * nu + c, x0, x1, x2, x3, nb, pal);
+    }
+    [[unroll]] for (uint r = 0u; r < ROWS; ++r) {
+      const float v = subgroupAdd(acc[r]);
+      if (TEAM) {
+        if (subgroupElect()) part[gl_SubgroupID * ROWS + r] = v;
+      } else if (subgroupElect() && row0 + r < pc.rows) {
+        a[yb + row0 + r] = v;
+      }
+    }
+    if (TEAM) {
+      barrier();
+      const uint r = gl_LocalInvocationIndex;
+      if (r < ROWS && row0 + r < pc.rows) {
+        float v = 0.0;
+        for (uint g = 0u; g < gl_NumSubgroups; ++g) v += part[g * ROWS + r];
+        a[yb + row0 + r] = v;
+      }
+      barrier();
+    }
+  }
+}

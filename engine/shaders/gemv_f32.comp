@@ -1,0 +1,24 @@
+#version 460
+// Baseline: plain FP32 GEMV (one subgroup per row), same structure as fused_iq2_gemv.comp.
+// Used only to compare bandwidth / time per row against the fused 2-bit kernel.
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x_id = 0) in;
+
+layout(std430, binding = 0) readonly buffer W { vec4 w4[]; };
+layout(std430, binding = 1) readonly buffer X { vec4 x4[]; };
+layout(std430, binding = 2) writeonly buffer Y { float y[]; };
+
+layout(push_constant) uniform PC { uint rows; uint cols; } pc;
+
+void main() {
+  const uint vpr = pc.cols >> 2;
+  const uint stride = gl_NumWorkGroups.x * gl_NumSubgroups;
+  for (uint row = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID; row < pc.rows; row += stride) {
+    float acc = 0.0;
+    for (uint v = gl_SubgroupInvocationID; v < vpr; v += gl_SubgroupSize) acc += dot(w4[row * vpr + v], x4[v]);
+    acc = subgroupAdd(acc);
+    if (subgroupElect()) y[row] = acc;
+  }
+}

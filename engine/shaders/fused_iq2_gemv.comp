@@ -1,0 +1,82 @@
+#version 460
+// Fused IQ2_P GEMV: y = W x, W in the .sub4 IQ2_P SoA layout (see engine/include/sub4/sub4_format.h).
+//
+// One subgroup computes ROWS (=4) rows. Each lane streams whole u32 code words (16 weights), expands
+// the 2-bit palette codes in registers, multiplies with x and accumulates; each row's partial sums are
+// reduced with one subgroupAdd. Weights are never materialized in a wider format.
+//
+// x is the hot operand (4 bytes per weight vs ~0.27 for the weights), so it is staged once per
+// workgroup in shared memory and each 16-float slice is reused from registers for ROWS rows.
+// Rows are walked with a grid-stride loop, so the result is correct for any subgroup size the driver
+// picks (8/16/32/64) and any dispatch size.
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x_id = 0) in;
+layout(constant_id = 1) const uint XS = 2048;   // shared x capacity in vec4 (host: maxComputeSharedMemorySize/16)
+
+const uint ROWS = 4u;
+
+layout(std430, binding = 0) readonly buffer Codes { uint codes[]; };      // n/16 words, 2 bits per weight
+layout(std430, binding = 1) readonly buffer Subs  { uint subs[]; };       // per 256-block: 8 x 4-bit scales
+layout(std430, binding = 2) readonly buffer Dpk   { uint dpk[]; };        // per 256-block: f16 d, 2 per word
+layout(std430, binding = 3) readonly buffer X     { vec4 x4[]; };         // cols floats
+layout(std430, binding = 4) writeonly buffer Y    { float y[]; };         // rows floats
+
+layout(push_constant) uniform PC {
+  vec4 pal;    // 4-entry palette (per tensor), sorted ascending
+  uint rows;
+  uint cols;   // multiple of 256
+} pc;
+
+shared vec4 xs[XS];
+
+float pv(uint q, vec4 p) {  // palette lookup without dynamic indexing
+  return (q & 2u) != 0u ? ((q & 1u) != 0u ? p.w : p.z) : ((q & 1u) != 0u ? p.y : p.x);
+}
+
+float dot16(uint c, vec4 a, vec4 b, vec4 d, vec4 e, vec4 p) {
+  return pv(c, p) * a.x + pv(c >> 2, p) * a.y + pv(c >> 4, p) * a.z + pv(c >> 6, p) * a.w
+       + pv(c >> 8, p) * b.x + pv(c >> 10, p) * b.y + pv(c >> 12, p) * b.z + pv(c >> 14, p) * b.w
+       + pv(c >> 16, p) * d.x + pv(c >> 18, p) * d.y + pv(c >> 20, p) * d.z + pv(c >> 22, p) * d.w
+       + pv(c >> 24, p) * e.x + pv(c >> 26, p) * e.y + pv(c >> 28, p) * e.z + pv(c >> 30, p) * e.w;
+}
+
+void main() {
+  const uint wpr = pc.cols >> 4;                       // code words per row
+  const uint nv = pc.cols >> 2;                        // x as vec4
+  const bool shared_x = nv <= XS;                      // uniform: same for the whole dispatch
+  if (shared_x) {
+    for (uint i = gl_LocalInvocationIndex; i < nv; i += gl_WorkGroupSize.x) xs[i] = x4[i];
+    barrier();
+  }
+  const vec4 pal = pc.pal;
+  const uint stride = gl_NumWorkGroups.x * gl_NumSubgroups * ROWS;
+  for (uint row0 = (gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID) * ROWS; row0 < pc.rows; row0 += stride) {
+    float acc[ROWS];
+    [[unroll]] for (uint r = 0u; r < ROWS; ++r) acc[r] = 0.0;
+    for (uint w = gl_SubgroupInvocationID; w < wpr; w += gl_SubgroupSize) {
+      const uint xo = w << 2;                          // 16 floats = 4 vec4
+      vec4 a, b, d, e;
+      if (shared_x) { a = xs[xo]; b = xs[xo + 1u]; d = xs[xo + 2u]; e = xs[xo + 3u]; }
+      else          { a = x4[xo]; b = x4[xo + 1u]; d = x4[xo + 2u]; e = x4[xo + 3u]; }
+      const uint sub_shift = ((w & 15u) >> 1) << 2;    // 2 words per 32-value sub-block
+      [[unroll]] for (uint r = 0u; r < ROWS; ++r) {
+        const uint row = row0 + r;
+        if (row < pc.rows) {                           // uniform across the subgroup
+          const uint gw = row * wpr + w;
+          const uint blk = gw >> 4;                    // 16 words per 256-value block
+          const uint s = (subs[blk] >> sub_shift) & 15u;
+          const vec2 dd = unpackHalf2x16(dpk[blk >> 1]);
+          const float scale = ((blk & 1u) != 0u ? dd.y : dd.x) * float(s + 1u) * (1.0 / 16.0);
+          acc[r] += scale * dot16(codes[gw], a, b, d, e, pal);
+        }
+      }
+    }
+    [[unroll]] for (uint r = 0u; r < ROWS; ++r) {
+      const float t = subgroupAdd(acc[r]);
+      if (subgroupElect() && row0 + r < pc.rows) y[row0 + r] = t;
+    }
+  }
+}

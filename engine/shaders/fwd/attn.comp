@@ -1,0 +1,70 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// Sparse attention over the KV cache: workgroup (head, token) visits only the tokens picked by qsa_select
+// plus the unfinished tail group. C1 = max visited tokens, C2 = 1: Q4_0 KV rows, 0: F32.
+layout(push_constant) uniform PC { uint q, k, v, list, o, p0, heads, kvh, hd, ctx, budget, ratio; float scale; } pc;
+shared float p[C1];
+shared float red[gl_WorkGroupSize.x];
+uint sel_tok(uint lo, uint n, uint full, uint j) {
+  return j < n * pc.ratio ? au[lo + 1u + j / pc.ratio] * pc.ratio + j % pc.ratio : full + (j - n * pc.ratio);
+}
+float half_at(uint base, uint i) { const vec2 x = unpackHalf2x16(su[base + (i >> 1)]); return (i & 1u) != 0u ? x.y : x.x; }
+void main() {
+  const uint hd = gl_WorkGroupID.x, t = gl_WorkGroupID.y, li = gl_LocalInvocationIndex, L = gl_WorkGroupSize.x;
+  const uint seen = pc.p0 + t + 1u, full = seen / pc.ratio * pc.ratio;
+  const uint lo = pc.list + t * (pc.budget + 1u), n = au[lo], J = n * pc.ratio + (seen - full);
+  const uint per = pc.hd >> 6, rw = C2 != 0u ? per * 9u : pc.hd, kh = hd / (pc.heads / pc.kvh);
+  const uint qb = (pc.q + (t * pc.heads + hd) * pc.hd) >> 2;
+  float mx = -3.4e38;
+  for (uint j = li; j < J; j += L) {
+    const uint r = pc.k + (kh * pc.ctx + sel_tok(lo, n, full, j)) * rw;
+    float d = 0.0;
+    if (C2 != 0u) {
+      for (uint b = 0u; b < (pc.hd >> 5); ++b) {
+        float e = 0.0;
+        [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+          const uint c = su[r + per + b * 4u + k];
+          e += dot(vec4(uvec4(c, c >> 4, c >> 8, c >> 12) & 15u) - 8.0, a4[qb + b * 8u + k * 2u])
+             + dot(vec4(uvec4(c >> 16, c >> 20, c >> 24, c >> 28) & 15u) - 8.0, a4[qb + b * 8u + k * 2u + 1u]);
+        }
+        d += e * half_at(r, b);
+      }
+    } else {
+      for (uint k = 0u; k < (pc.hd >> 2); ++k) d += dot(vec4(s[r + k * 4u], s[r + k * 4u + 1u], s[r + k * 4u + 2u], s[r + k * 4u + 3u]), a4[qb + k]);
+    }
+    p[j] = d * pc.scale;
+    mx = max(mx, p[j]);
+  }
+  red[li] = mx;
+  barrier();
+  for (uint i = 0u; i < L; ++i) mx = max(mx, red[i]);
+  barrier();
+  float sum = 0.0;
+  for (uint j = li; j < J; j += L) { p[j] = exp(p[j] - mx); sum += p[j]; }
+  red[li] = sum;
+  barrier();
+  sum = 0.0;
+  for (uint i = 0u; i < L; ++i) sum += red[i];
+  const uint ob = pc.o + (t * pc.heads + hd) * pc.hd;
+  for (uint wd = li; wd < (pc.hd >> 3); wd += L) {  // one lane = 8 consecutive output dims
+    vec4 x0 = vec4(0.0), x1 = vec4(0.0);
+    for (uint j = 0u; j < J; ++j) {
+      const uint r = pc.v + (kh * pc.ctx + sel_tok(lo, n, full, j)) * rw;
+      if (C2 != 0u) {
+        const uint c = su[r + per + wd];
+        const float f = p[j] * half_at(r, wd >> 2);
+        x0 += f * (vec4(uvec4(c, c >> 4, c >> 8, c >> 12) & 15u) - 8.0);
+        x1 += f * (vec4(uvec4(c >> 16, c >> 20, c >> 24, c >> 28) & 15u) - 8.0);
+      } else {
+        const uint e = r + wd * 8u;
+        x0 += p[j] * vec4(s[e], s[e + 1u], s[e + 2u], s[e + 3u]);
+        x1 += p[j] * vec4(s[e + 4u], s[e + 5u], s[e + 6u], s[e + 7u]);
+      }
+    }
+    x0 /= sum; x1 /= sum;
+    const uint e = ob + wd * 8u;
+    a[e] = x0.x; a[e + 1u] = x0.y; a[e + 2u] = x0.z; a[e + 3u] = x0.w;
+    a[e + 4u] = x1.x; a[e + 5u] = x1.y; a[e + 6u] = x1.z; a[e + 7u] = x1.w;
+  }
+}

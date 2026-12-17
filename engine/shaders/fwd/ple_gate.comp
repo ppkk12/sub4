@@ -1,0 +1,19 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// PLE gate, one workgroup per (token, stream): g = key.query / sqrt(H); y = sigmoid(sign(g) sqrt(max(|g|,1e-6))) * value
+layout(push_constant) uniform PC { uint k, q, v, y, hid, streams, total; float f; } pc;
+shared float red[gl_WorkGroupSize.x];
+void main() {
+  const uint g = gl_WorkGroupID.x, li = gl_LocalInvocationIndex;
+  if (g >= pc.total) return;
+  float p = 0.0;
+  for (uint i = li; i < pc.hid; i += gl_WorkGroupSize.x) p += a[pc.k + g * pc.hid + i] * a[pc.q + g * pc.hid + i];
+  red[li] = p;
+  barrier();
+  float sum = 0.0;
+  for (uint i = 0u; i < gl_WorkGroupSize.x; ++i) sum += red[i];
+  const float x = sum * pc.f, gate = sigm(sign(x) * sqrt(max(abs(x), 1e-6)));
+  for (uint i = li; i < pc.hid; i += gl_WorkGroupSize.x)
+    a[pc.y + g * pc.hid + i] = gate * a[pc.v + (g / pc.streams) * pc.hid + i];
+}

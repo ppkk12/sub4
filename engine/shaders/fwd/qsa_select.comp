@@ -1,0 +1,59 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// QSA group selection, one workgroup per query token: score = sum_heads relu(q . key), keep the best `budget`
+// groups (ties: lowest index). Scores are >= 0, so their bit patterns are ordered and the budget-th largest is
+// found by a 31-step bit search. Output per query: [count][group ids ascending].
+layout(push_constant) uniform PC { uint q, st, sc, list, p0, budget, heads, dim, ratio, gmax; } pc;
+const uint L = gl_WorkGroupSize.x;
+shared uint cnt;
+shared uint c0[L], c1[L];
+void main() {
+  const uint t = gl_WorkGroupID.x, li = gl_LocalInvocationIndex;
+  const uint G = (pc.p0 + t + 1u) / pc.ratio;
+  const uint lo = pc.list + t * (pc.budget + 1u), so = pc.sc + t * pc.gmax;
+  if (G <= pc.budget) {
+    if (li == 0u) au[lo] = G;
+    for (uint g = li; g < G; g += L) au[lo + 1u + g] = g;
+    return;
+  }
+  const uint per = (G + L - 1u) / L, g0 = min(li * per, G), g1 = min(g0 + per, G);
+  for (uint g = g0; g < g1; ++g) {
+    float v = 0.0;
+    for (uint hh = 0u; hh < pc.heads; ++hh) {
+      const uint qb = (pc.q + (t * pc.heads + hh) * pc.dim) >> 2, kb = (pc.st + g * pc.dim) >> 2;
+      float d = 0.0;
+      for (uint j = 0u; j < (pc.dim >> 2); ++j) d += dot(a4[qb + j], s4[kb + j]);
+      v += max(d, 0.0);
+    }
+    a[so + g] = v + 0.0;
+  }
+  barrier(); memoryBarrierBuffer();
+  uint thr = 0u;
+  for (int b = 30; b >= 0; --b) {
+    const uint cand = thr | (1u << b);
+    if (li == 0u) cnt = 0u;
+    barrier();
+    uint c = 0u;
+    for (uint g = g0; g < g1; ++g) if (floatBitsToUint(a[so + g]) >= cand) ++c;
+    atomicAdd(cnt, c);
+    barrier();
+    if (cnt >= pc.budget) thr = cand;
+    barrier();
+  }
+  uint gt = 0u, eq = 0u;
+  for (uint g = g0; g < g1; ++g) { const uint v = floatBitsToUint(a[so + g]); if (v > thr) ++gt; else if (v == thr) ++eq; }
+  c0[li] = gt; c1[li] = eq;
+  barrier();
+  uint all_gt = 0u, out_pos = 0u, eq_pos = 0u;
+  for (uint i = 0u; i < L; ++i) all_gt += c0[i];
+  const uint ties = pc.budget - all_gt;
+  for (uint i = 0u; i < li; ++i) { out_pos += c0[i] + min(c1[i], ties - min(ties, eq_pos)); eq_pos += c1[i]; }
+  for (uint g = g0; g < g1; ++g) {
+    const uint v = floatBitsToUint(a[so + g]);
+    bool take = v > thr;
+    if (v == thr) { take = eq_pos < ties; ++eq_pos; }
+    if (take) { au[lo + 1u + out_pos] = g; ++out_pos; }
+  }
+  if (li == 0u) au[lo] = pc.budget;
+}

@@ -1,0 +1,26 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// One workgroup per group: y = x * inversesqrt(sum(x^2) * m + eps) * scale * (bias + weight) * act(gate).
+// Covers RMSNorm (weight stored as an offset, bias 1), the GDN gated norm (bias 0) and L2 norm (m = 1).
+layout(push_constant) uniform PC { uint xo, yo, wo, zo, n, wmod, xs, total, gpt, ts; float m, eps, scale, bias; uint silu_gate; } pc;
+shared float red[gl_WorkGroupSize.x];
+void main() {
+  const uint g = gl_WorkGroupID.x, li = gl_LocalInvocationIndex;
+  if (g >= pc.total) return;
+  const uint x0 = pc.xo + (g / pc.gpt) * pc.ts + (g % pc.gpt) * pc.xs;  // gpt groups per token, ts words apart
+  float p = 0.0;
+  for (uint i = li; i < pc.n; i += gl_WorkGroupSize.x) p += a[x0 + i] * a[x0 + i];
+  red[li] = p;
+  barrier();
+  float sum = 0.0;
+  for (uint i = 0u; i < gl_WorkGroupSize.x; ++i) sum += red[i];
+  const float f = inversesqrt(sum * pc.m + pc.eps) * pc.scale;
+  const uint w0 = pc.wo + (g % pc.wmod) * pc.n;  // wmod = 1: the same weight for every group
+  for (uint i = li; i < pc.n; i += gl_WorkGroupSize.x) {
+    float v = a[x0 + i] * f;
+    if (pc.wo != NONE) v *= pc.bias + wf[w0 + i];
+    if (pc.zo != NONE) { const float z = a[pc.zo + g * pc.n + i]; v *= pc.silu_gate != 0u ? silu(z) : sigm(z); }
+    a[pc.yo + g * pc.n + i] = v;
+  }
+}

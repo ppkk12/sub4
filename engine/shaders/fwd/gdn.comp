@@ -1,0 +1,44 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// Gated DeltaNet recurrence. Every (value head, value dim) column of the state is independent, so one
+// invocation owns one column (C1 = key_dim / 4 vec4) and walks all tokens of the batch:
+//   S *= exp(g);  S += k (v - k'S) beta;  out = q'S
+// A column does not fit in registers for a whole subgroup, so it stays in memory and each pass over it is fused:
+// With pc.dec / pc.del the updates are also written to the state buffer, for gdn_replay.comp.
+// apply token t-1's update, accumulate token t-1's output and token t's k'S. T tokens take T + 1 passes.
+layout(push_constant) uniform PC { uint q, k, v, b, aa, alog, dt, st, o, T, heads, kheads, vd, vs, dec, del; } pc;
+void main() {
+  const uint i = gl_GlobalInvocationID.x;
+  if (i >= pc.heads * pc.vd) return;
+  const uint hd = i / pc.vd, kh = hd / (pc.heads / pc.kheads);
+  const uint sb = (pc.st >> 2) + i * C1;
+  const float al = exp(wf[pc.alog + hd]), dt = wf[pc.dt + hd];
+  float dec = 1.0, delta = 0.0;  // update of the previous token
+  for (uint t = 0u; t <= pc.T; ++t) {
+    const bool upd = t > 0u, cur = t < pc.T;
+    const uint pb = (t - 1u) * pc.kheads + kh, cb = t * pc.kheads + kh;
+    const uint qp = (pc.q >> 2) + pb * C1, kp = (pc.k >> 2) + pb * C1, kc = (pc.k >> 2) + cb * C1;
+    float kv = 0.0, r = 0.0;
+    for (uint j = 0u; j < C1; ++j) {
+      precise vec4 c = s4[sb + j];
+      if (upd) {
+        c = c * dec + a4[kp + j] * delta;
+        s4[sb + j] = c;
+        r += dot(c, a4[qp + j]);
+      }
+      if (cur) kv += dot(c, a4[kc + j]);
+    }
+    if (upd) a[pc.o + (t - 1u) * pc.heads * pc.vd + i] = r;
+    if (cur) {
+      const float ax = a[pc.aa + t * pc.heads + hd] + dt;
+      const float sp = ax > 20.0 ? ax : log(1.0 + exp(ax));
+      dec = exp(-al * sp);
+      delta = (a[pc.v + t * pc.vs + i] - kv * dec) * sigm(a[pc.b + t * pc.heads + hd]);
+      if (pc.dec != NONE) {
+        if (i % pc.vd == 0u) s[pc.dec + t * pc.heads + hd] = dec;
+        s[pc.del + t * pc.heads * pc.vd + i] = delta;
+      }
+    }
+  }
+}

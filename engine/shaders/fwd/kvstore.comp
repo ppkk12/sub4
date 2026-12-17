@@ -1,0 +1,44 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// Writes K or V rows [t][kv_head][head_dim] into the KV cache. C2 = 1: Q4_0 (4.5 bpw, same rounding as
+// packer/quants.py), 0: F32 (reference tests only). Row = [f16 d x hd/32][4-bit codes, value i at nibble i].
+// One invocation handles 64 values = 2 blocks, so it owns whole words.
+layout(push_constant) uniform PC { uint x, st, p0, T, kvh, hd, ctx; } pc;
+uint half_rne(float f) {  // round-to-nearest-even; packHalf2x16's rounding is implementation-defined
+  const uint b = floatBitsToUint(f), sg = (b >> 16) & 0x8000u;
+  const int e = int((b >> 23) & 255u) - 112;
+  uint m = b & 0x7FFFFFu;
+  if (e >= 31) return sg | 0x7C00u;
+  if (e <= 0) {
+    if (e < -10) return sg;
+    m |= 0x800000u;
+    const uint sh = uint(14 - e), r = m >> sh, rem = m & ((1u << sh) - 1u), hb = 1u << (sh - 1u);
+    return sg | (r + ((rem > hb || (rem == hb && (r & 1u) != 0u)) ? 1u : 0u));
+  }
+  const uint r = (uint(e) << 10) | (m >> 13), rem = m & 0x1FFFu;
+  return sg | (r + ((rem > 0x1000u || (rem == 0x1000u && (r & 1u) != 0u)) ? 1u : 0u));
+}
+void main() {
+  const uint per = pc.hd >> 6, i = gl_GlobalInvocationID.x;
+  if (i >= pc.T * pc.kvh * per) return;
+  const uint part = i % per, r = i / per, kv = r % pc.kvh, t = r / pc.kvh;
+  const uint src = pc.x + i * 64u;
+  const uint rw = C2 != 0u ? per * 9u : pc.hd;
+  const uint dst = pc.st + (kv * pc.ctx + pc.p0 + t) * rw;
+  if (C2 == 0u) { for (uint j = 0u; j < 64u; ++j) s[dst + part * 64u + j] = a[src + j]; return; }
+  uint dw = 0u;
+  for (uint b = 0u; b < 2u; ++b) {
+    const uint o = src + b * 32u;
+    float mx = 0.0;
+    for (uint j = 0u; j < 32u; ++j) if (abs(a[o + j]) > abs(mx)) mx = a[o + j];
+    const float d = mx / -8.0, inv = d != 0.0 ? 1.0 / d : 0.0;
+    dw |= half_rne(d) << (16u * b);
+    for (uint k = 0u; k < 4u; ++k) {
+      uint word = 0u;
+      for (uint j = 0u; j < 8u; ++j) word |= uint(clamp(trunc(a[o + k * 8u + j] * inv + 8.5), 0.0, 15.0)) << (4u * j);
+      su[dst + per + part * 8u + b * 4u + k] = word;
+    }
+  }
+  su[dst + part] = dw;
+}

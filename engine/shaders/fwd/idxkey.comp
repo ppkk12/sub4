@@ -1,0 +1,29 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// QSA indexer keys: for each completed group of `ratio` tokens, mean -> RMSNorm -> RoPE at the group's first
+// position. `x` is the first *new* token's row; ratio-1 history rows sit right before it.
+layout(push_constant) uniform PC { uint x, wo, st, g0, p0, dim, ratio, tab, rh; float eps; } pc;
+shared float red[gl_WorkGroupSize.x];
+float mean_at(uint g, uint i) {
+  float v = 0.0;
+  for (uint j = 0u; j < pc.ratio; ++j) v += a[pc.x + (g * pc.ratio + j) * pc.dim + i - pc.p0 * pc.dim];
+  return v / float(pc.ratio);
+}
+void main() {
+  const uint g = pc.g0 + gl_WorkGroupID.x, li = gl_LocalInvocationIndex;
+  float p = 0.0;
+  for (uint i = li; i < pc.dim; i += gl_WorkGroupSize.x) { const float v = mean_at(g, i); p += v * v; }
+  red[li] = p;
+  barrier();
+  float sum = 0.0;
+  for (uint i = 0u; i < gl_WorkGroupSize.x; ++i) sum += red[i];
+  const float f = inversesqrt(sum / float(pc.dim) + pc.eps);
+  const uint tb = pc.tab + (g * pc.ratio + pc.ratio - 1u - pc.p0) * 2u * pc.rh;  // table starts at p0 - (ratio-1)
+  for (uint i = li; i < pc.dim; i += gl_WorkGroupSize.x) {
+    float v = mean_at(g, i) * f * (1.0 + wf[pc.wo + i]);
+    if (i < pc.rh) v = v * hf[tb + i] - mean_at(g, i + pc.rh) * f * (1.0 + wf[pc.wo + i + pc.rh]) * hf[tb + pc.rh + i];
+    else if (i < 2u * pc.rh) v = v * hf[tb + i - pc.rh] + mean_at(g, i - pc.rh) * f * (1.0 + wf[pc.wo + i - pc.rh]) * hf[tb + i];
+    s[pc.st + g * pc.dim + i] = v;
+  }
+}

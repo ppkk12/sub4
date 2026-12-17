@@ -1,0 +1,17 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// Rebuilds a GDN state after the first T tokens of a step from the state before the step and the updates gdn.comp
+// saved (decay per head, delta per column, normalized k). Everything lives in the state buffer. Needs no weights.
+layout(push_constant) uniform PC { uint snap, k, dec, del, st, T, heads, kheads, vd; } pc;
+void main() {
+  const uint i = gl_GlobalInvocationID.x;
+  if (i >= pc.heads * pc.vd) return;
+  const uint hd = i / pc.vd, kh = hd / (pc.heads / pc.kheads);
+  for (uint j = 0u; j < C1; ++j) {
+    precise vec4 c = s4[(pc.snap >> 2) + i * C1 + j];
+    for (uint t = 0u; t < pc.T; ++t)
+      c = c * s[pc.dec + t * pc.heads + hd] + s4[(pc.k >> 2) + (t * pc.kheads + kh) * C1 + j] * s[pc.del + t * pc.heads * pc.vd + i];
+    s4[(pc.st >> 2) + i * C1 + j] = c;
+  }
+}

@@ -1,0 +1,31 @@
+# builds
+build/
+out/
+*.exe
+*.obj
+*.pdb
+*.spv
+__pycache__/
+*.pyc
+.venv/
+refenv/
+.vs/
+.vscode/
+
+# models, packs, calibration statistics and measurement output (large; made by packer/ or downloaded)
+/models/
+*.sub4
+*.sub4.index.json
+*.safetensors
+*.npz
+*.raw
+sub4_ple_bench.bin
+*.log
+
+# local settings and secrets
+.claude/settings.local.json
+.env*
+.modal.toml
+
+# Hugging Face upload staging (hard links to models/)
+/hub/stage/

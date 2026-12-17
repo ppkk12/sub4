@@ -1,0 +1,23 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// Orthonormal Walsh-Hadamard transform: y[t] = H x[t] for vectors of n (a power of two) values, one workgroup per
+// vector, y may be x. C1 = the largest n. A few vectors per layer, so the shared array does not limit throughput.
+layout(push_constant) uniform PC { uint x, y, n; } pc;
+shared float v[C1];
+void main() {
+  const uint me = gl_LocalInvocationIndex, lanes = gl_WorkGroupSize.x, at = gl_WorkGroupID.x * pc.n;
+  for (uint i = me; i < pc.n; i += lanes) v[i] = a[pc.x + at + i];
+  barrier();
+  for (uint s = 1u; s < pc.n; s <<= 1) {
+    for (uint b = me; b < pc.n / 2u; b += lanes) {
+      const uint i = (b / s) * 2u * s + (b & (s - 1u));
+      const float p = v[i], q = v[i + s];
+      v[i] = p + q;
+      v[i + s] = p - q;
+    }
+    barrier();
+  }
+  const float f = inversesqrt(float(pc.n));
+  for (uint i = me; i < pc.n; i += lanes) a[pc.y + at + i] = v[i] * f;
+}
