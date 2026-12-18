@@ -190,6 +190,10 @@ if(SUB4_BUILD_TESTS AND SUB4_WITH_VULKAN AND Python3_FOUND)
               --vram-experts-kib 0 --dump ${SUB4_E2E}/repro_a.raw)
   sub4_logits(moe_repro_small_cache ${SUB4_E2E}/tiny_mix.sub4 ${SUB4_E2E}/tiny_mix.bin --kv f32 --tol 1e-3
               --vram-experts-kib 0 --ram-kib 700 --dump ${SUB4_E2E}/repro_b.raw)
+  sub4_logits(moe_repro_resized_cache ${SUB4_E2E}/tiny_mix.sub4 ${SUB4_E2E}/tiny_mix.bin --kv f32 --tol 1e-3
+              --vram-experts-kib 0 --resize-kib 700 --dump ${SUB4_E2E}/repro_c.raw)
+  add_test(NAME moe_repro_resized_bitwise COMMAND ${CMAKE_COMMAND} -E compare_files ${SUB4_E2E}/repro_a.raw ${SUB4_E2E}/repro_c.raw)
+  set_tests_properties(moe_repro_resized_bitwise PROPERTIES DEPENDS "moe_repro_big_cache;moe_repro_resized_cache" SKIP_RETURN_CODE 2)
   add_test(NAME moe_repro_bitwise COMMAND ${CMAKE_COMMAND} -E compare_files ${SUB4_E2E}/repro_a.raw ${SUB4_E2E}/repro_b.raw)
   set_tests_properties(moe_repro_bitwise PROPERTIES DEPENDS "moe_repro_big_cache;moe_repro_small_cache" SKIP_RETURN_CODE 2)  # 2: no files, references were skipped
   # Negative control: another model's weights must be rejected.

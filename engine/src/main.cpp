@@ -185,10 +185,12 @@ struct Args {
   int n = 16;
   bool ignore_eos = false, n_given = false;
   uint32_t draft = o.max_draft;
+  bool     fixed_cache = false, fixed_vram = false;
   int parse(int argc, char** argv);  // 0, or an exit code
 };
 
 int Args::parse(int argc, char** argv) {
+  std::string profile = "auto";
   for (int i = 3; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "--no-crc") { o.verify_crc = false; continue; }
@@ -213,20 +215,33 @@ int Args::parse(int argc, char** argv) {
     else if (a == "--top-p-expert") o.moe.top_p = static_cast<float>(std::atof(v));
     else if (a == "--min-experts") o.moe.min_active = std::atoi(v);
     else if (a == "--cache-bias") o.moe.cache_bias = static_cast<float>(std::atof(v));
+    else if (a == "--lookahead-margin") o.moe.lookahead_margin = static_cast<float>(std::atof(v));
     else if (a == "--ids") for (const char* p = v; *p;) { char* e; ids.push_back(std::strtol(p, &e, 10)); if (e == p) return 2; p = *e ? e + 1 : e; }
     else if (a == "-n") { n = std::atoi(v); n_given = true; }
     else if (a == "--ctx") o.ctx = std::atoi(v);
     else if (a == "--batch") o.batch = std::atoi(v);
     else if (a == "--threads") o.threads = std::atoi(v);
-    else if (a == "--vram-limit-mib") o.vram_limit = std::min<uint64_t>(o.vram_limit, uint64_t(std::atoll(v)) << 20);
+    else if (a == "--lock-ram") o.moe.lock_ram = std::atoi(v) != 0;
+    else if (a == "--mem-profile") profile = v;
+    else if (a == "--vram-limit-mib") { o.vram_limit = std::min<uint64_t>(o.vram_limit, uint64_t(std::atoll(v)) << 20); fixed_vram = true; }
     else if (a == "--vram-experts-mib") o.vram_experts = uint64_t(std::atoll(v)) << 20;
     else if (a == "--ple-hot") o.ple_hot = std::atoi(v);
     else if (a == "--draft") draft = o.max_draft = std::min(std::max(std::atoi(v), 0), 16);
     else if (a == "--trace") o.moe.trace = v;
     else if (a == "--free-ram-mib") o.free_ram = uint64_t(std::atoll(v)) << 20;
-    else if (a == "--ram-experts-mib") o.moe.ram_expert_bytes = uint64_t(std::atoll(v)) << 20;
+    else if (a == "--ram-experts-mib") { o.moe.ram_expert_bytes = uint64_t(std::atoll(v)) << 20; fixed_cache = true; }
     else { std::fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; }
   }
+  // auto: by the RAM of this PC. 8 (or 8gb), 16, 32 ...: as if it had that much, never more than it really has.
+  uint64_t ram = sub4::io::total_ram();
+  if (profile != "auto") {
+    const double g = std::atof(profile.c_str());
+    if (g < 8) { std::fprintf(stderr, "--mem-profile takes auto or the RAM to plan for in GB (8, 16, 32, ...)\n"); return 2; }
+    ram = std::min(ram, static_cast<uint64_t>(g * (1ull << 30)));
+  }
+  o.ram_budget = sub4::io::ram_budget_for(ram);
+  o.scale_vram = !fixed_vram && (profile == "auto" || o.ram_budget > sub4::io::kRamBudgetBytes);
+  o.adapt = !fixed_cache;  // a cache size given by hand stays as it is, for measurements
   return 0;
 }
 
@@ -274,7 +289,7 @@ int cmd_chat(int argc, char** argv, bool server) {
   sub4::ChatFormat fmt;
   if (!load_tokenizer(a, argv[2], tok, fmt)) return 1;
   std::string err;
-  if (!sub4::io::limit_current_process_memory(sub4::io::kRamBudgetBytes, &err)) std::fprintf(stderr, "warning: no RAM limit: %s\n", err.c_str());
+  if (!sub4::io::limit_current_process_memory(a.o.ram_budget, &err)) std::fprintf(stderr, "warning: no RAM limit: %s\n", err.c_str());
   if (!a.seeded) a.sampling.seed = std::random_device{}();
   try {
     sub4::Engine e;
@@ -347,7 +362,7 @@ int cmd_gen(int argc, char** argv) {
   }
   if (ids.empty()) { std::fprintf(stderr, "--ids or --prompt is required\n"); return 2; }
   std::string err;
-  if (!sub4::io::limit_current_process_memory(sub4::io::kRamBudgetBytes, &err)) std::fprintf(stderr, "warning: no RAM limit: %s\n", err.c_str());
+  if (!sub4::io::limit_current_process_memory(a.o.ram_budget, &err)) std::fprintf(stderr, "warning: no RAM limit: %s\n", err.c_str());
   auto now = [] { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
   try {
     sub4::Engine e;
@@ -391,7 +406,8 @@ int cmd_gen(int argc, char** argv) {
     const double nr = double(dc.disk_reads() - reads0);
     std::printf("expert reads per token: %.0f reads, %.0f MiB; %.1f ms per read (submit to seen complete)\n", nr / std::max(g, 1),
                 (dc.disk_bytes() - bytes0) / 1048576.0 / std::max(g, 1), nr ? (dc.read_ms() - rms0) / nr : 0.0);
-    std::printf("page faults: %.0f per token; %.0f MiB physical RAM free\n", double(mem.page_faults - faults0) / std::max(g, 1), mem.avail_phys / 1048576.0);
+    std::printf("page faults: %.0f per token; %.0f MiB physical RAM free; expert cache now %.0f MiB\n", double(mem.page_faults - faults0) / std::max(g, 1),
+                mem.avail_phys / 1048576.0, dc.arena_bytes() / 1048576.0);
     if (o.profile) {
       std::printf("MoE time per token: route %.2f, lookahead %.2f, GPU submit %.2f, CPU experts %.2f ms (gate+up %.2f, activation %.2f, down %.2f, sum %.2f)\n",
                   m.route_ms * k, m.predict_ms * k, m.submit_ms * k, m.cpu_ms * k, m.gate_up_ms * k, m.act_ms * k, m.down_ms * k, m.sum_ms * k);
@@ -405,7 +421,7 @@ int cmd_gen(int argc, char** argv) {
                     x.second.n * k, x.second.ms / x.second.n);
     }
     std::printf("peak: VRAM %.0f MiB (limit %.0f), process commit %.0f MiB (job limit %.0f)\n", e.context().vram_peak() / 1048576.0,
-                o.vram_limit / 1048576.0, sub4::io::job_peak_process_memory() / 1048576.0, sub4::io::kRamBudgetBytes / 1048576.0);
+                e.context().vram_limit() / 1048576.0, sub4::io::job_peak_process_memory() / 1048576.0, o.ram_budget / 1048576.0);
     return 0;
   } catch (const std::exception& ex) {
     std::fprintf(stderr, "error: %s\n", ex.what());
@@ -440,6 +456,6 @@ int main(int argc, char** argv) {
               "       sub4 info MODEL.sub4 | sub4 devices\n"
               "       sub4 score MODEL.sub4 --ids 1,2,3 [--save FILE] [--base FILE] [gen options]   perplexity of a text\n"
               "       sub4 gen MODEL.sub4 --ids 1,2,3 | --prompt TEXT [-n N] [--ctx N] [--batch N] [--threads N] [--vram-limit-mib N]\n"
-              "                [--vram-experts-mib N] [--ram-experts-mib N] [--no-lookahead] [--no-crc] [--ignore-eos] [--ping-pong] [--cpu-float] [--free-ram-mib N] [--ple-hot 0|1] [--draft N] [--top-p-expert P] [--min-experts N] [--cache-bias B] [--trace FILE] [--profile]\n");
+              "                [--mem-profile auto|8|16|32] [--vram-experts-mib N] [--ram-experts-mib N] [--no-lookahead] [--lookahead-margin L] [--no-crc] [--ignore-eos] [--ping-pong] [--cpu-float] [--free-ram-mib N] [--ple-hot 0|1] [--draft N] [--top-p-expert P] [--min-experts N] [--cache-bias B] [--trace FILE] [--profile]\n");
   return 2;
 }

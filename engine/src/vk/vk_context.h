@@ -19,6 +19,7 @@ inline constexpr uint64_t kVramBudgetBytes = 3584ull << 20;
 struct ContextOptions {
   int      device_index = -1;          // -1: prefer discrete, then integrated
   uint64_t vram_limit = kVramBudgetBytes;
+  bool     scale_to_device = false;    // discrete GPU: raise vram_limit to the OS budget minus a margin
   bool     abort_on_budget_violation = false;  // engine runtime sets true; tests probe the refusal
 };
 

@@ -123,7 +123,8 @@ bool SplitMoe::init(vk::Context& ctx, vk::VramPool& pool, vk::Kernels& k, vk::St
     }
 
   cache_ = std::make_unique<io::ExpertCache>(f_, ex_, recent_);
-  if (!cache_->init(o_.ram_expert_bytes, err)) return false;
+  if (o_.lock_ram) cache_->lock_pages();
+  if (!cache_->init(o_.ram_expert_bytes, o_.ram_expert_max, err)) return false;
 
   staging_.resize(8);
   for (Staging& s : staging_)

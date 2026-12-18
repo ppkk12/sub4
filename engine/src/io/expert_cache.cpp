@@ -1,6 +1,7 @@
 #include "io/expert_cache.h"
 
 #include <windows.h>
+#include <immintrin.h>
 
 #include <algorithm>
 #include <chrono>
@@ -28,9 +29,10 @@ ExpertCache::~ExpertCache() {
   }
   if (iocp_) CloseHandle(iocp_);
   if (h_) CloseHandle(h_);
+  if (arena_) VirtualFree(arena_, 0, MEM_RELEASE);
 }
 
-bool ExpertCache::init(uint64_t budget, std::string* err) {
+bool ExpertCache::init(uint64_t budget, uint64_t most, std::string* err) {
   // Unit: the largest one that wastes at most 3% to rounding (large units fragment less).
   uint64_t sum = 0, largest = 4096;
   for (const ExpertEntry& x : ex_)
@@ -44,17 +46,19 @@ bool ExpertCache::init(uint64_t budget, std::string* err) {
   max_units_ = static_cast<uint32_t>((largest + unit_ - 1) / unit_);
   uint64_t all = 0;
   for (uint32_t e = 0; e < ex_.size(); ++e) if (ex_[e].present) all += units(e);
-  const uint64_t n = std::min(budget / unit_, std::max<uint64_t>(all, 2 * max_units_));
+  const uint64_t cap = std::max<uint64_t>(all, 2 * max_units_), n = std::min(budget / unit_, cap);
+  max_n_ = std::min(std::max(budget, most) / unit_, cap);
   if (n < 2 * max_units_) {
     if (err) *err = "expert RAM budget is smaller than two experts";
     return false;
   }
-  arena_.reset(n * unit_);
-  if (!arena_.data()) {
+  arena_ = static_cast<uint8_t*>(VirtualAlloc(nullptr, max_n_ * unit_, MEM_RESERVE, PAGE_READWRITE));
+  if (!arena_ || !VirtualAlloc(arena_, n * unit_, MEM_COMMIT, PAGE_READWRITE)) {
     if (err) *err = "cannot commit the expert RAM arena (" + std::to_string(n * unit_ >> 20) + " MiB)";
     return false;
   }
   owner_.assign(n, -1);
+  lock_range(0, n);
   ov_.assign(ex_.size() * sizeof(OVERLAPPED) / sizeof(uint64_t), 0);
   HANDLE h = ReOpenFile(f_.file().handle(), GENERIC_READ, FILE_SHARE_READ,
                         FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS);
@@ -68,6 +72,51 @@ bool ExpertCache::init(uint64_t budget, std::string* err) {
     if (err) *err = "CreateIoCompletionPort: " + last_error_string(GetLastError());
     return false;
   }
+  return true;
+}
+
+// Memory cleaners and Windows itself trim the working set: the arena's pages are then compressed or written to the page
+// file, and every later read into them has to bring them back first.
+void ExpertCache::lock_range(size_t from, size_t to) {
+  if (!lock_ || to <= from) return;
+  SIZE_T lo = 0, hi = 0;
+  const HANDLE self = GetCurrentProcess();
+  const SIZE_T more = (to - from) * unit_;
+  if (!GetProcessWorkingSetSize(self, &lo, &hi) || !SetProcessWorkingSetSize(self, lo + more, std::max(hi, lo + more) + more)) return;
+  constexpr size_t kStep = 64ull << 20;
+  for (size_t a = from * unit_, end = to * unit_; a < end; a += kStep) {
+    const size_t n = std::min(kStep, end - a);
+    if (!VirtualLock(arena_ + a, n)) return;
+    locked_ += n;
+  }
+}
+
+bool ExpertCache::full() const {
+  // Experts come in several sizes, so gaps always remain: "no free unit" would practically never be true.
+  return size_t(std::count(owner_.begin(), owner_.end(), -1)) <= std::max<size_t>(max_units_, owner_.size() / 8);
+}
+
+bool ExpertCache::resize(uint64_t bytes) {
+  const size_t old = owner_.size(), n = std::clamp<size_t>(bytes / unit_, std::min<size_t>(2 * max_units_, old), max_n_);
+  if (n > old) {
+    if (!VirtualAlloc(arena_ + old * unit_, (n - old) * unit_, MEM_COMMIT, PAGE_READWRITE)) return false;
+    owner_.resize(n, -1);
+    lock_range(old, n);
+    return true;
+  }
+  reap(0);
+  for (size_t u = n; u < old; ++u)
+    if (const int32_t o = owner_[u]; o >= 0 && (st_[o].pins || st_[o].loading)) return false;
+  for (size_t u = n; u < old; ++u) {
+    const int32_t o = owner_[u];
+    if (o < 0) continue;
+    const int32_t a = st_[o].unit, k = static_cast<int32_t>(units(o));  // may begin below n
+    for (int32_t i = a; i < a + k; ++i) owner_[i] = -1;
+    st_[o] = {};
+  }
+  owner_.resize(n);
+  if (n < old) locked_ = std::min<uint64_t>(locked_, n * uint64_t(unit_));
+  if (n < old) VirtualFree(arena_ + n * unit_, (old - n) * unit_, MEM_DECOMMIT);
   return true;
 }
 
@@ -133,7 +182,15 @@ void ExpertCache::reap(uint32_t timeout) {
   if (!in_flight_) return;
   OVERLAPPED_ENTRY en[16];
   ULONG n = 0;
-  if (!GetQueuedCompletionStatusEx(iocp_, en, 16, &n, timeout, FALSE)) {
+  // Like Stream::wait: this thread stays awake for the length of a few reads. Asleep, it and the workers it has to wake
+  // next lose more time than the read took (1.17x tokens/s measured).
+  constexpr double kSpinMs = 10;
+  bool got = false;
+  for (const double t0 = timeout ? now_ms() : 0; timeout && !got && now_ms() - t0 < kSpinMs;) {
+    got = GetQueuedCompletionStatusEx(iocp_, en, 16, &n, 0, FALSE);
+    if (!got) for (int i = 0; i < 64; ++i) _mm_pause();
+  }
+  if (!got && !GetQueuedCompletionStatusEx(iocp_, en, 16, &n, timeout, FALSE)) {
     if (GetLastError() != WAIT_TIMEOUT) throw std::runtime_error("expert read: " + last_error_string(GetLastError()));
     return;
   }

@@ -179,7 +179,7 @@ class Server {
                   "\"vram_mib\":%.0f,\"vram_limit_mib\":%.0f,\"ram_mib\":%.0f,\"ram_limit_mib\":%.0f,\"free_ram_mib\":%.0f}",
                   l.state, (unsigned long long)l.requests, l.p.prompt_done, l.p.prompt_total, l.p.generated, l.p.tok_s(),
                   rate(l.p.prompt_done, l.p.prompt_s), e_.context().vram_peak() / kMiB, e_.context().vram_limit() / kMiB, m.private_commit / kMiB,
-                  io::kRamBudgetBytes / kMiB, m.avail_phys / kMiB);
+                  e_.options().ram_budget / kMiB, m.avail_phys / kMiB);
     return b;
   }
   static double rate(uint32_t n, double s) { return s > 0 ? n / s : 0; }

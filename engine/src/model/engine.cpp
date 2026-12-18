@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <future>
 #include <map>
 #include <stdexcept>
 
@@ -17,6 +18,7 @@ double now_ms() {
 }
 constexpr uint32_t kNo = 0xFFFFFFFFu;
 constexpr double   kMiB = 1048576.0;
+constexpr uint64_t kMinExpertRam = 128ull << 20;
 
 struct NormPC { uint32_t xo, yo, wo, zo, n, wmod, xs, total, gpt, ts; float m, eps, scale, bias; uint32_t silu_gate; };
 struct ElemPC { uint32_t x, y, z, u, n, d0, d1, d2, d3, d4; float f; };
@@ -69,6 +71,7 @@ bool Engine::open(const std::wstring& path, const EngineOptions& opt, std::strin
 
     vk::ContextOptions co;
     co.vram_limit = opt_.vram_limit;
+    co.scale_to_device = opt_.scale_vram;
     if (!ctx_.init(co, err)) return false;
     vk::KernelParams kp;
     kp.gdn_key_dim = cfg_.gdn_kdim;
@@ -94,17 +97,19 @@ bool Engine::open(const std::wstring& path, const EngineOptions& opt, std::strin
     plan.state_bytes = uint64_t(std::max(state_words_, 16u)) * 4;
     plan.scratch_bytes = uint64_t(a_.words) * 4;
     plan.host_bytes = uint64_t(h_.words) * 4;
-    plan.expert_budget = opt_.vram_experts != EngineOptions::kAuto ? opt_.vram_experts : ctx_.integrated() ? 0 : 2300ull << 20;
+    plan.expert_budget = opt_.vram_experts != EngineOptions::kAuto ? opt_.vram_experts : ctx_.integrated() ? 0 : opt_.scale_vram ? UINT64_MAX : 2300ull << 20;
     // Integrated GPU: "VRAM" is system RAM and counts into the process commit, so the two expert pools share what
     // the RAM budget leaves after everything that must be resident. A discrete GPU keeps its full pool.
     constexpr uint64_t kRamReserve = 256ull << 20;  // staging, readback, command buffers, thread stacks, driver
-    constexpr uint64_t kMinExpertRam = 128ull << 20;
     const uint64_t phys = mem0.avail_phys + mem0.private_commit;
     const uint64_t ram_cap = phys > opt_.free_ram ? phys - opt_.free_ram : 0;
+    auto budget_left = [&](uint64_t pending) {
+      const uint64_t used = io::mem_snapshot().private_commit + pending + kRamReserve;
+      return opt_.ram_budget > used ? opt_.ram_budget - used : 0;
+    };
     auto ram_left = [&](uint64_t pending) {
       const uint64_t used = io::mem_snapshot().private_commit + pending + kRamReserve;
-      const uint64_t budget = io::kRamBudgetBytes > used ? io::kRamBudgetBytes - used : 0;
-      return std::min(budget, ram_cap > used + kMinExpertRam ? ram_cap - used : kMinExpertRam);
+      return std::min(budget_left(pending), ram_cap > used + kMinExpertRam ? ram_cap - used : kMinExpertRam);
     };
     if (ctx_.integrated()) {
       uint64_t pending = plan.slot_bytes * 2 + plan.state_bytes + plan.scratch_bytes + plan.host_bytes;
@@ -128,6 +133,8 @@ bool Engine::open(const std::wstring& path, const EngineOptions& opt, std::strin
     // A token needs 16 PLE rows (4 KiB reads, a few ms) but ~300 experts (~1 MiB reads): RAM goes to experts first.
     if (opt_.ple_hot < 0) opt_.ple_hot = ram_left(routers + head + hot) >= std::min(opt_.moe.ram_expert_bytes, experts);
     if (!load_tables(err)) return false;
+    // ram_expert_max set by the caller (tests): resizable without the automatic policy
+    opt_.moe.ram_expert_max = opt_.adapt ? std::min(opt_.moe.ram_expert_bytes, budget_left(routers)) : std::min(opt_.moe.ram_expert_max, budget_left(routers));
     opt_.moe.ram_expert_bytes = std::min(opt_.moe.ram_expert_bytes, ram_left(routers));
     moe_ = std::make_unique<SplitMoe>(file_, cfg_, opt_.moe, *tp_);
     if (!moe_->init(ctx_, pool_, kern_, compute_, transfer_, ml_, opt_.batch, err)) return false;
@@ -606,6 +613,10 @@ void Engine::step(const int32_t* ids, uint32_t T, float* logits, bool all) {
   }
   float* hf = pool_.host_f32();
   rope_table(T, hf + h_.rope);
+  // The PLE rows (16 small reads per token) are first needed by the PLE layer: read them while the layers before it run.
+  std::vector<float> ple_v(ple_ ? size_t(T) * cfg_.ple_dim : 0);
+  std::future<void>  ple_done;
+  if (ple_) ple_done = std::async(std::launch::async, [&] { ple_vectors(ids, T, ple_v.data()); });
   {
     std::vector<uint32_t> keys(ids, ids + T);
     std::vector<uint8_t>  raw(size_t(T) * embed_->row_bytes());
@@ -616,11 +627,6 @@ void Engine::step(const int32_t* ids, uint32_t T, float* logits, bool all) {
       cpu::dequant_row(qt(embed_c_), raw.data() + size_t(t) * embed_->row_bytes(), 1, H, 0, row.data());
       std::memcpy(hf + h_.emb + size_t(t) * H, row.data(), H * 4ull);
     }
-  }
-  if (ple_) {
-    std::vector<float> v(size_t(T) * cfg_.ple_dim);
-    ple_vectors(ids, T, v.data());
-    std::memcpy(hf + h_.ple, v.data(), v.size() * 4);
   }
   st_.io_ms += now_ms() - t0;
 
@@ -649,7 +655,13 @@ void Engine::step(const int32_t* ids, uint32_t T, float* logits, bool all) {
     } else {
       merge(cb, set, prev, T);
     }
-    if (w.pk.rows) rec_ple(cb, set, w, T);
+    if (w.pk.rows) {
+      const double tp = now_ms();
+      ple_done.get();
+      std::memcpy(hf + h_.ple, ple_v.data(), ple_v.size() * 4);
+      st_.io_ms += now_ms() - tp;
+      rec_ple(cb, set, w, T);
+    }
     hyper(cb, set, w.attn, a_.inj_a, T);
     if (cfg_.is_full[l]) rec_attn(cb, set, w, T);
     else rec_gdn(cb, set, w, T);
@@ -700,6 +712,16 @@ void Engine::step(const int32_t* ids, uint32_t T, float* logits, bool all) {
   st_.total_ms += now_ms() - t0;
 }
 
+// The free memory at start-up says little about the next hour: other programs come and go.
+void Engine::adapt_memory() {
+  if (!opt_.adapt || ++adapt_in_ < 4) return;
+  adapt_in_ = 0;
+  io::ExpertCache& c = moe_->cache();
+  const uint64_t now = c.arena_bytes();
+  const uint64_t to = io::adapt_cache(now, io::mem_snapshot().avail_phys, opt_.free_ram, kMinExpertRam, opt_.moe.ram_expert_max, c.full());
+  if (to != now) c.resize(to);
+}
+
 void Engine::eval(const int32_t* tokens, size_t n, float* logits, bool all) {
   if (pos_ + n > opt_.ctx) throw std::runtime_error("context is full (" + std::to_string(opt_.ctx) + " tokens)");
   for (size_t i = 0; i < n; ++i)
@@ -707,6 +729,7 @@ void Engine::eval(const int32_t* tokens, size_t n, float* logits, bool all) {
   for (size_t i = 0; i < n;) {
     const uint32_t T = static_cast<uint32_t>(std::min<size_t>(opt_.batch, n - i));
     const bool last = i + T == n;
+    adapt_memory();
     step(tokens + i, T, all ? logits + i * cfg_.vocab : last ? logits : nullptr, all);
     i += T;
   }
@@ -716,9 +739,9 @@ std::string Engine::memory_report() const {
   char s[640];
   std::snprintf(s, sizeof s,
                 "%s\n  experts in VRAM: %u pinned + %u LFU slots\n"
-                "RAM: common weights (staging) %.1f, lm_head + PLE + I/O rings %.1f, expert cache + routers %.1f MiB (arena %.1f MiB in units of %u KiB)",
+                "RAM: common weights (staging) %.1f, lm_head + PLE + I/O rings %.1f, expert cache + routers %.1f MiB (arena %.1f MiB in units of %u KiB, %.1f locked)",
                 pool_.report().c_str(), moe_->pinned(), moe_->lfu_slots(), pp_->host_bytes() / kMiB, ram_tables_ / kMiB,
-                moe_->ram_bytes() / kMiB, moe_->cache().arena_bytes() / kMiB, moe_->cache().unit_bytes() >> 10);
+                moe_->ram_bytes() / kMiB, moe_->cache().arena_bytes() / kMiB, moe_->cache().unit_bytes() >> 10, moe_->cache().locked_bytes() / kMiB);
   return s;
 }
 
