@@ -25,7 +25,7 @@ Sub4 は、35B の MoE モデル [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwe
 `sub4.exe` を[ビルド](#ビルド)したら、次の 3 つです。モデルは Hugging Face から取得します（自分で作る手順は「[モデルを自分で作る](#モデルを自分で作るmodal)」）。
 
 ```powershell
-hf download <HF_REPO> model.sub4 tokenizer.json --local-dir models
+hf download ppkk12/sub4 model.sub4 tokenizer.json --local-dir models
 ```
 ```powershell
 .\engine\build\sub4.exe chat models\model.sub4

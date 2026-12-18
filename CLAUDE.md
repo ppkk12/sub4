@@ -512,12 +512,12 @@ ctest の中身:
 `logits_*` には参照用の venv が要る。一度だけ `./packer/setup_ref_env.ps1 <ビルドディレクトリ>` を実行してから configure し直す。
 
 ### 公開（GitHub と Hugging Face）
-- `README.md` のリポジトリ名は `hf download <HF_REPO> ...` の 1 か所だけ。Hugging Face のリポジトリ名が決まったらそこを書き換える。
+- リポジトリは GitHub・Hugging Face とも `ppkk12/sub4`。README に書いているのは `hf download ppkk12/sub4 ...` の 1 か所だけ。
 - Hugging Face へは `hub/upload.ps1` で上げる（`model.sub4`、`tokenizer.json`、`LICENSE`、`hub/MODEL_CARD.md` から作る README）。
   先に `hf auth login`（書き込み権限のトークン）。`-DryRun` でアップロード以外を確かめられる。中断したら同じコマンドで再開する。
   ```powershell
-  ./hub/upload.ps1 -Repo NAME/REPO -GitHub https://github.com/NAME/REPO -DryRun
-  ./hub/upload.ps1 -Repo NAME/REPO -GitHub https://github.com/NAME/REPO
+  ./hub/upload.ps1 -Repo ppkk12/sub4 -GitHub https://github.com/ppkk12/sub4 -DryRun
+  ./hub/upload.ps1 -Repo ppkk12/sub4 -GitHub https://github.com/ppkk12/sub4
   ```
 - ファイルは `hub/stage/` にハードリンクで並べるので、`models/` と同じドライブで実行する（24 GiB の複製はしない）。
 
