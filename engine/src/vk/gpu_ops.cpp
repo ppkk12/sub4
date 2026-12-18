@@ -1,6 +1,9 @@
 #include "vk/gpu_ops.h"
 
+#include <immintrin.h>
+
 #include <algorithm>
+#include <chrono>
 #include <iterator>
 #include <stdexcept>
 
@@ -105,6 +108,13 @@ uint64_t Stream::submit(VkCommandBuffer cb, std::initializer_list<Wait> waits) {
 
 void Stream::wait(uint64_t value) const {
   if (!value) return;
+  // Stay awake for the few milliseconds a layer takes: sleeping costs the wake-up, and the core and the workers behind it
+  // slow down meanwhile (1.09x tokens/s measured). Only this one thread spins; longer waits still sleep.
+  const auto t0 = std::chrono::steady_clock::now();
+  do {
+    if (done(value)) return;
+    for (int i = 0; i < 64; ++i) _mm_pause();
+  } while (std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(5));
   VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
   wi.semaphoreCount = 1;
   wi.pSemaphores = &sem_;

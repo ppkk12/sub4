@@ -1,5 +1,6 @@
 #include "vk/vk_context.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -82,6 +83,9 @@ bool Context::init(const ContextOptions& opt, std::string* err) {
     if (err) *err = "VK_EXT_memory_budget is required (VRAM budget must be observable)";
     return false;
   }
+  if (opt_.scale_to_device && !integrated())
+    for (const HeapBudget& h : heap_budgets())
+      if (h.device_local && h.budget > 512 * MiB) opt_.vram_limit = std::max(opt_.vram_limit, h.budget - 512 * MiB);
 
   VkPhysicalDeviceSubgroupSizeControlProperties sgc{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES};
   VkPhysicalDeviceSubgroupProperties sg{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};

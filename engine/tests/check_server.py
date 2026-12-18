@@ -11,6 +11,10 @@ import tempfile
 import time
 
 
+for _s in (sys.stdout, sys.stderr):  # the Japanese console code page cannot print every answer
+    _s.reconfigure(encoding="utf-8", errors="replace")
+
+
 def main() -> int:
     exe, model = sys.argv[1:3]
     port = int(sys.argv[sys.argv.index("--port") + 1]) if "--port" in sys.argv else 8099

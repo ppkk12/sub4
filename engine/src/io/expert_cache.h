@@ -27,7 +27,14 @@ class ExpertCache {
   ~ExpertCache();
   ExpertCache(const ExpertCache&) = delete;
   ExpertCache& operator=(const ExpertCache&) = delete;
-  bool init(uint64_t budget_bytes, std::string* err);
+  // Starts with budget_bytes; resize() can go up to max_bytes.
+  bool init(uint64_t budget_bytes, uint64_t max_bytes, std::string* err);
+  // Gives memory back to Windows or takes more. Experts in the part that goes away are dropped. Between steps only;
+  // false if an expert there is in use or the memory cannot be committed (the size then stays as it was).
+  bool resize(uint64_t bytes);
+  void lock_pages() { lock_ = true; }  // before init(): keep the arena in physical RAM (VirtualLock, best effort)
+  uint64_t locked_bytes() const { return locked_; }
+  bool full() const;  // only gaps are left
 
   bool resident(uint32_t e) const { return st_[e].ready; }
   bool known(uint32_t e) const { return st_[e].unit >= 0; }  // resident or being read
@@ -40,7 +47,7 @@ class ExpertCache {
 
   uint32_t min_experts() const { return static_cast<uint32_t>(owner_.size() / max_units_); }  // that fit at any time
   uint32_t unit_bytes() const { return unit_; }
-  uint64_t arena_bytes() const { return arena_.size(); }
+  uint64_t arena_bytes() const { return owner_.size() * uint64_t(unit_); }
   uint64_t disk_reads() const { return reads_; }
   uint64_t disk_bytes() const { return bytes_; }
   double   read_ms() const { return read_ms_; }  // sum over reads of submit -> seen complete
@@ -48,14 +55,18 @@ class ExpertCache {
  private:
   struct State { int32_t unit = -1; uint32_t pins = 0; bool ready = false, loading = false; double t0 = 0; };
   uint32_t units(uint32_t e) const { return (ex_[e].bytes + unit_ - 1) / unit_; }
-  uint8_t* at(uint32_t e) { return arena_.data() + size_t(st_[e].unit) * unit_; }
+  uint8_t* at(uint32_t e) { return arena_ + size_t(st_[e].unit) * unit_; }
   void start_read(uint32_t e);
   void reap(uint32_t timeout_ms);
 
   const Sub4File&                 f_;
   const std::vector<ExpertEntry>& ex_;
   const std::vector<float>&       score_;
-  AlignedBuffer                   arena_;
+  uint8_t*                        arena_ = nullptr;  // address space for max_n_ units, committed up to owner_.size()
+  size_t                          max_n_ = 0;
+  bool                            lock_ = false;
+  uint64_t                        locked_ = 0;
+  void lock_range(size_t from, size_t to);  // units
   uint32_t                        unit_ = 4096, max_units_ = 1;
   std::vector<int32_t>            owner_;  // per unit: expert, or -1
   std::vector<State>              st_;     // per expert
