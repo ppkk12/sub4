@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "format/sub4_reader.h"
+#include "io/job_limits.h"
 
 using namespace sub4;
 
@@ -21,6 +22,17 @@ int main(int argc, char** argv) {
   if (argc < 2) {
     std::printf("usage: test_sub4_reader FILE.sub4\n");
     return 2;
+  }
+  {  // memory profiles and the cache size policy
+    constexpr uint64_t G = 1ull << 30, M = 1ull << 20;
+    check(io::ram_budget_for(8 * G) == 4608 * M && io::ram_budget_for(0) == 4608 * M, "8 GB keeps the 4,608 MiB budget");
+    check(io::ram_budget_for(16 * G) == 12 * G && io::ram_budget_for(32 * G) == 24 * G, "larger PCs leave a quarter, at least 4 GiB");
+    const uint64_t keep = G, lo = 128 * M, hi = 2 * G;
+    check(io::adapt_cache(G, G, keep, lo, hi, true) == G, "enough free RAM: no change");
+    check(io::adapt_cache(G, 400 * M, keep, lo, hi, true) == G - 624 * M, "short of RAM: shrink by what is missing");
+    check(io::adapt_cache(300 * M, 0, keep, lo, hi, true) == lo && io::adapt_cache(64 * M, 0, keep, lo, hi, true) == 64 * M, "never below the minimum");
+    check(io::adapt_cache(G, 4 * G, keep, lo, hi, true) == G + 256 * M && io::adapt_cache(G, 4 * G, keep, lo, hi, false) == G, "grow in steps, only when full");
+    check(io::adapt_cache(hi - M, 4 * G, keep, lo, hi, true) == hi && io::adapt_cache(hi, 4 * G, keep, lo, hi, true) == hi, "never above the maximum");
   }
   Sub4File f;
   std::string err;

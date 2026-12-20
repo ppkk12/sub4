@@ -1,7 +1,10 @@
 #include "util/json.h"
 
 #include <cctype>
+#include <charconv>
+#include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 
 namespace sub4 {
@@ -10,7 +13,18 @@ struct P {
   const char* p;
   const char* e;
   std::string err;
+  bool        whole = false;
   int         depth = 0;
+
+  static bool valid_number(const std::string& s) {  // -?(0|[1-9]d*)(.d+)?([eE][+-]?d+)?
+    size_t i = s[0] == '-';
+    auto digits = [&] { const size_t a = i; while (i < s.size() && s[i] >= '0' && s[i] <= '9') ++i; return i > a; };
+    const size_t a = i;
+    if (!digits() || (s[a] == '0' && i > a + 1)) return false;
+    if (i < s.size() && s[i] == '.') { ++i; if (!digits()) return false; }
+    if (i < s.size() && (s[i] == 'e' || s[i] == 'E')) { if (++i < s.size() && (s[i] == '+' || s[i] == '-')) ++i; if (!digits()) return false; }
+    return i == s.size();
+  }
 
   bool fail(const char* m) { if (err.empty()) err = std::string("json: ") + m; return false; }
   void ws() { while (p < e && (*p == ' ' || *p == '\n' || *p == '\t' || *p == '\r')) ++p; }
@@ -79,7 +93,9 @@ struct P {
         if (!string(k)) { ok = false; break; }
         ws();
         if (p >= e || *p++ != ':') { ok = fail("expected ':'"); break; }
-        if (!value(o.obj[k])) { ok = false; break; }
+        if (!o.obj.count(k)) o.keys.push_back(k);
+        Json& slot = o.obj[k] = Json{};  // a repeated key: the last one wins
+        if (!value(slot)) { ok = false; break; }
         ws();
         if (p < e && *p == ',') { ++p; continue; }
         if (p < e && *p == '}') { ++p; break; }
@@ -110,7 +126,9 @@ struct P {
       while (q < e && (std::isdigit(static_cast<unsigned char>(*q)) || *q == '-' || *q == '+' || *q == '.' || *q == 'e' || *q == 'E')) ++q;
       if (q == p) return fail("unexpected character");
       o.type = Json::Num;
-      o.num = std::strtod(std::string(p, q).c_str(), nullptr);
+      o.str.assign(p, q);
+      o.num = std::strtod(o.str.c_str(), nullptr);
+      if (whole && !valid_number(o.str)) return fail("bad number");
       p = q;
     }
     --depth;
@@ -132,11 +150,54 @@ std::string Json::string(const std::string& k, const std::string& def) const {
   const Json& j = (*this)[k];
   return j.type == Str ? j.str : def;
 }
-bool Json::parse(const std::string& text, Json& out, std::string* err) {
-  P s{text.data(), text.data() + text.size(), {}};
+bool Json::parse(const std::string& text, Json& out, std::string* err, bool whole) {
+  P s{text.data(), text.data() + text.size(), {}, whole};
   out = Json{};
-  if (s.value(out)) return true;
+  if (s.value(out)) {
+    s.ws();
+    if (!whole || s.p == s.e) return true;
+    s.fail("text after the value");
+  }
   if (err) *err = s.err;
   return false;
+}
+std::string Json::quote(const std::string& s) {
+  std::string o = "\"";
+  char b[8];
+  for (const char ch : s) {
+    const auto c = static_cast<unsigned char>(ch);
+    if (c == '"' || c == '\\') { o += '\\'; o += ch; }
+    else if (c == '\n') o += "\\n";
+    else if (c == '\r') o += "\\r";
+    else if (c == '\t') o += "\\t";
+    else if (c == '\b') o += "\\b";
+    else if (c == '\f') o += "\\f";
+    else if (c < 0x20) { std::snprintf(b, sizeof b, "\\u%04x", c); o += b; }
+    else o += ch;
+  }
+  return o + '"';
+}
+std::string Json::dump() const {
+  std::string s;
+  switch (type) {
+    case Null: return "null";
+    case Bool: return b ? "true" : "false";
+    case Str: return quote(str);
+    case Num: {
+      if (str.find_first_of(".eE") == std::string::npos && !str.empty()) return str;
+      char t[400];  // like Python's repr(float): shortest digits that read back the same, scientific outside 1e-4 ... 1e16
+      const double a = std::fabs(num);
+      const bool sci = a != 0 && (a < 1e-4 || a >= 1e16);
+      const auto r = std::to_chars(t, t + sizeof t, num, sci ? std::chars_format::scientific : std::chars_format::fixed);
+      s.assign(t, r.ptr);
+      return sci || s.find('.') != std::string::npos ? s : s + ".0";
+    }
+    case Arr:
+      for (const Json& x : arr) s += (s.empty() ? "" : ", ") + x.dump();
+      return "[" + s + "]";
+    default:
+      for (const std::string& k : keys) s += (s.empty() ? "" : ", ") + quote(k) + ": " + obj.at(k).dump();
+      return "{" + s + "}";
+  }
 }
 }  // namespace sub4

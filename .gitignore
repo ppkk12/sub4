@@ -2,6 +2,7 @@
 build/
 out/
 *.exe
+*.zip
 *.obj
 *.pdb
 *.spv

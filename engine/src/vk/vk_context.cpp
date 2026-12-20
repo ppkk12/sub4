@@ -1,5 +1,6 @@
 #include "vk/vk_context.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -82,6 +83,9 @@ bool Context::init(const ContextOptions& opt, std::string* err) {
     if (err) *err = "VK_EXT_memory_budget is required (VRAM budget must be observable)";
     return false;
   }
+  if (opt_.scale_to_device && !integrated())
+    for (const HeapBudget& h : heap_budgets())
+      if (h.device_local && h.budget > 512 * MiB) opt_.vram_limit = std::max(opt_.vram_limit, h.budget - 512 * MiB);
 
   VkPhysicalDeviceSubgroupSizeControlProperties sgc{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES};
   VkPhysicalDeviceSubgroupProperties sg{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
@@ -185,9 +189,17 @@ std::vector<HeapBudget> Context::heap_budgets() const {
     v[i].size = m2.memoryProperties.memoryHeaps[i].size;
     v[i].budget = b.heapBudget[i];
     v[i].usage = b.heapUsage[i];
+    if (opt_.os_budget_for_test) v[i].budget = opt_.os_budget_for_test;
     v[i].device_local = (m2.memoryProperties.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0;
   }
   return v;
+}
+
+void Context::warn_os_budget(const std::string& why) const {
+  if (os_budget_warned_) return;
+  os_budget_warned_ = true;
+  std::fprintf(stderr, "WARNING: Windows lowered the GPU memory share of this program (%s), usually because other "
+                       "programs need it. Sub4 goes on, but may get slower.\n", why.c_str());
 }
 
 void Context::assert_vram_budget(const char* where) const {
@@ -195,8 +207,10 @@ void Context::assert_vram_budget(const char* where) const {
   std::string why = "Sub4 allocations " + std::to_string(vram_used_ / MiB) + " MiB, limit " + std::to_string(opt_.vram_limit / MiB) + " MiB";
   for (const auto& h : heap_budgets())
     if (h.device_local && h.usage > h.budget) {
-      bad = true;
-      why += "; heap usage " + std::to_string(h.usage / MiB) + " MiB > OS budget " + std::to_string(h.budget / MiB) + " MiB";
+      const std::string over = "heap usage " + std::to_string(h.usage / MiB) + " MiB > OS budget " + std::to_string(h.budget / MiB) + " MiB";
+      why += "; " + over;
+      if (integrated()) warn_os_budget(over);
+      else bad = true;
     }
   if (!bad) return;
   std::fprintf(stderr, "FATAL VRAM budget violation at %s: %s\n", where, why.c_str());
@@ -247,10 +261,12 @@ bool Context::check_budget(uint32_t heap, VkDeviceSize size, std::string* err) c
           std::to_string(size / MiB) + " MiB > " + std::to_string(opt_.vram_limit / MiB) + " MiB";
   } else {
     auto hb = heap_budgets();
-    if (hb[heap].usage + size > hb[heap].budget)
-      why = "VK_EXT_memory_budget: heap usage " + std::to_string(hb[heap].usage / MiB) + " MiB + request " +
-            std::to_string(size / MiB) + " MiB > budget " + std::to_string(hb[heap].budget / MiB) +
-            " MiB (would spill to shared memory)";
+    if (hb[heap].usage + size > hb[heap].budget) {
+      const std::string over = "heap usage " + std::to_string(hb[heap].usage / MiB) + " MiB + request " +
+                               std::to_string(size / MiB) + " MiB > OS budget " + std::to_string(hb[heap].budget / MiB) + " MiB";
+      if (integrated()) warn_os_budget(over);
+      else why = "VK_EXT_memory_budget: " + over + " (would spill to shared memory)";
+    }
   }
   if (why.empty()) return true;
   if (opt_.abort_on_budget_violation) {

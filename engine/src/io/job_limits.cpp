@@ -44,6 +44,12 @@ MemSnapshot mem_snapshot() {
   return m;
 }
 
+uint64_t total_ram() {
+  MEMORYSTATUSEX s{};
+  s.dwLength = sizeof s;
+  return GlobalMemoryStatusEx(&s) ? s.ullTotalPhys : 0;
+}
+
 bool limit_current_process_memory(uint64_t limit_bytes, std::string* err) {
   HANDLE job = CreateJobObjectW(nullptr, nullptr);
   if (!job) {

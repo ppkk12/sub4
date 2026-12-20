@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Download a packed .sub4 from the Modal volume safely on a nearly full disk, verifying every chunk's CRC32.
 
-  python packer/fetch_sub4.py OUT.sub4 [--name model-v3.sub4]
+  python packer/fetch_sub4.py OUT.sub4 [--name model-v2.sub4]
 
 Files in a folder with the NTFS compression attribute take twice their size while incompressible data is written
 (measured), and Direct I/O should not go through compression either, so such a folder is refused. This reserves exactly the final size first, writes front to back, stops (and removes the partial file) when less
@@ -21,7 +21,7 @@ import zlib
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("out")
-    ap.add_argument("--name", default="model-v3.sub4")
+    ap.add_argument("--name", default="model-v2.sub4")
     ap.add_argument("--min-free-gib", type=float, default=2.0)
     a = ap.parse_args()
     import modal

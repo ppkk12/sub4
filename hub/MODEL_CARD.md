@@ -29,15 +29,16 @@ The model is read from the SSD as it runs; only the experts in use are kept in m
 
 ## Use
 
-Build `sub4.exe` as described in the [Sub4 README]({{GITHUB_URL}}#ビルド), then:
+Get `sub4-win-x64.zip` from the [releases]({{GITHUB_URL}}/releases) or build `sub4.exe` yourself ([Sub4 README]({{GITHUB_URL}}#ビルド)), then:
 
 ```powershell
-hf download {{HF_REPO}} model.sub4 tokenizer.json --local-dir models
-.\engine\build\sub4.exe chat models\model.sub4
-.\engine\build\sub4.exe serve models\model.sub4 --port 8080
+.\sub4.exe run {{HF_REPO}}
 ```
 
-Keep the two files in one folder, on an NVMe SSD, and not in an NTFS-compressed folder.
+This downloads the two files (it can be interrupted and resumed), checks their SHA-256, and opens a chat page in the browser.
+An OpenAI-compatible API with `tools` support runs at `http://127.0.0.1:8080/v1`.
+
+If you download the files yourself, start Sub4 with `.\sub4.exe serve models\model.sub4`. Keep the two files in one folder, on an NVMe SSD, and not in an NTFS-compressed folder.
 
 ## Quantization
 
@@ -46,6 +47,7 @@ The importance of each of the 10,240 experts was measured on 1,000 calibration p
 - Experts: top 10% 4-bit (Q4_0), middle 30% 3-bit (Q3_0), bottom 60% about 2.2-bit (IQ2_P), all in a Walsh-Hadamard-rotated basis
 - Hyper-connections, attention, shared expert, PLE projections: 8-bit (Q8_0)
 - Linear attention (GDN), embeddings, LM head, PLE table: 4-bit (Q4_0) with scale search
+- Rounding errors in the experts, GDN and LM head are corrected with GPTQ
 - The vision tower is not included (text only)
 
 ## Measured results
@@ -54,9 +56,9 @@ Core i5-1235U, Intel Iris Xe (integrated), 8 GB RAM, NVMe SSD:
 
 | | |
 |---|---|
-| Memory used | 3.1 GiB in total, of which 1.7 GiB is GPU memory (shared with system RAM) |
-| Speed | 4.8 tok/s with a 900 MiB expert cache; about 3 tok/s when little RAM is free |
-| Against BF16 | perplexity +5.3%, KL 0.170, same top-1 token 84.4% (12 held-out texts, 4,788 tokens) |
+| Memory used | up to 4.2 GiB in total (limit 4.5), of which 1.7 GiB is GPU memory (shared with system RAM) |
+| Speed | about 4.2 tok/s (median of 6 prompts x 64 tokens, run twice; range 2.4 to 5.8) |
+| Against BF16 | perplexity +1.3%, KL 0.136, same top-1 token 87.0% (48 held-out texts of 1,024 tokens, the same quantized weights run in PyTorch) |
 
 Known issues: quantization still causes some errors, such as stray words in Japanese text and wrong facts.
 Discrete GPUs have not been tested.

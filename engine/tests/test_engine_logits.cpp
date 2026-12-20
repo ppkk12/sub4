@@ -76,6 +76,7 @@ int main(int argc, char** argv) {
   o.batch = 16;
   double tol = 1e-3;
   bool need_all = false;
+  uint64_t resize_kib = 0;  // shrink the expert cache to this and grow it back, in turn, before every eval
   std::string dump;
   for (int i = 3; i < argc; ++i) {
     const std::string a = argv[i];
@@ -88,6 +89,7 @@ int main(int argc, char** argv) {
     else if (a == "--cpu-float") o.moe.cpu_int16 = false;
     else if (a == "--direct") o.direct_weights = 1;
     else if (a == "--churn") { o.moe.lfu_factor = 0; o.moe.lfu_margin = 0; o.moe.max_dma_per_layer = 8; }  // replace LFU slots constantly
+    else if (a == "--resize-kib") { resize_kib = std::atoll(v); o.moe.ram_expert_max = UINT64_MAX; ++i; }
     else if (a == "--ram-kib") { o.moe.ram_expert_bytes = uint64_t(std::atoll(v)) << 10; ++i; }
     else if (a == "--vram-experts-kib") { o.vram_experts = uint64_t(std::atoll(v)) << 10; ++i; }
     else if (a == "--vram-limit-mib") { o.vram_limit = uint64_t(std::atoll(v)) << 20; ++i; }
@@ -149,8 +151,10 @@ int main(int argc, char** argv) {
                 s.total_ms / s.tokens, s.gpu_wait_ms / s.tokens, s.moe_ms / s.tokens, s.head_ms / s.tokens);
 
     e.reset();
+    uint32_t resized = 0;
     for (uint32_t at = 0, k = 0; at < ref.n; ++k) {  // splits 1, 7, 13, 1, 7 ... cross every group / conv boundary
       const uint32_t sz[3] = {1, 7, 13}, n = std::min(ref.n - at, sz[k % 3]);
+      if (resize_kib) resized += e.resize_expert_cache(k % 2 ? UINT64_MAX : resize_kib << 10);
       e.eval(ref.tok.data() + at, n, lg.data(), true);
       if (!dump.empty())
         std::ofstream(dump, at ? std::ios::binary | std::ios::app : std::ios::binary)
@@ -227,6 +231,8 @@ int main(int argc, char** argv) {
 
     bool ok = gen_ok && sp <= tol && e1.max <= tol && e2.max <= tol && !wrong && !e1.argmax_bad && !e2.argmax_bad;
     if (m.routed != m.gpu_pinned + m.gpu_lfu + m.cpu_ram + m.cpu_disk) { std::printf("expert accounting is inconsistent\n"); ok = false; }
+    if (resize_kib) std::printf("cache      : resized %u times\n", resized);
+    if (resize_kib && resized < 4) { std::printf("the cache was not resized\n"); ok = false; }
     if ((dma == 0) != (o.direct_weights == 1)) { std::printf("wrong layer weight path\n"); ok = false; }
     if ((o.moe.top_p < 1) != (m.skipped > 0)) { std::printf("adaptive top-K skipped %llu pairs\n", (unsigned long long)m.skipped); ok = false; }
     if (need_all && !(m.gpu_pinned && m.gpu_lfu && m.cpu_ram && m.cpu_disk && m.lfu_evictions)) {

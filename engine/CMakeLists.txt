@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(sub4 VERSION 0.1.0 LANGUAGES C CXX)
+project(sub4 VERSION 1.0.0 LANGUAGES C CXX)
 
 if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
   message(FATAL_ERROR "Sub4 targets Windows x64 only")
@@ -62,15 +62,17 @@ add_library(sub4_core STATIC
   src/format/sub4_reader.cpp
   src/io/direct_io.cpp
   src/io/expert_cache.cpp
+  src/io/hub.cpp
   src/cpu/cpu_kernels.cpp
   src/util/json.cpp
   src/util/thread_pool.cpp
   src/io/job_limits.cpp
   src/text/tokenizer.cpp
+  src/text/tool_calls.cpp
   src/text/chat_format.cpp)
 target_include_directories(sub4_core PUBLIC include src)
 target_compile_options(sub4_core PRIVATE ${SUB4_WARN})
-target_link_libraries(sub4_core PUBLIC psapi ws2_32)
+target_link_libraries(sub4_core PUBLIC psapi ws2_32 winhttp bcrypt)
 
 if(SUB4_WITH_VULKAN)
   target_sources(sub4_core PRIVATE src/vk/vk_loader.cpp src/vk/vk_context.cpp src/vk/gpu_ops.cpp src/vk/vram_pool.cpp
@@ -79,6 +81,11 @@ if(SUB4_WITH_VULKAN)
   foreach(s gemm norm elem conv gdn gdn_replay kvstore idxkey qsa_select attn ple_gate hadamard)
     sub4_shader(sub4_core ${CMAKE_CURRENT_SOURCE_DIR}/shaders/fwd/${s}.comp spv_${s})
   endforeach()
+  # The chat page of `sub4 serve` is part of the exe.
+  add_custom_command(OUTPUT ${SUB4_SHADER_OUT}/web_index.h
+    COMMAND ${CMAKE_COMMAND} -DIN=${CMAKE_CURRENT_SOURCE_DIR}/web/index.html -DOUT=${SUB4_SHADER_OUT}/web_index.h -DSYM=web_index -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed.cmake
+    DEPENDS web/index.html cmake/embed.cmake VERBATIM)
+  target_sources(sub4_core PRIVATE ${SUB4_SHADER_OUT}/web_index.h)
   target_link_libraries(sub4_core PUBLIC Vulkan::Headers)
   target_compile_definitions(sub4_core PUBLIC VK_NO_PROTOTYPES SUB4_WITH_VULKAN=1)
 endif()
@@ -87,6 +94,7 @@ endif()
 add_executable(sub4 src/main.cpp src/sub4.manifest)  # manifest: UTF-8 command line
 target_link_libraries(sub4 PRIVATE sub4_core)
 target_compile_options(sub4 PRIVATE ${SUB4_WARN})
+target_compile_definitions(sub4 PRIVATE SUB4_RELEASE="${PROJECT_VERSION}")
 
 # ------------------------------------------------------------------ tests
 if(SUB4_BUILD_TESTS)
@@ -98,6 +106,11 @@ if(SUB4_BUILD_TESTS)
   target_compile_options(test_direct_io PRIVATE ${SUB4_WARN})
   add_test(NAME direct_io_ple_bench COMMAND test_direct_io --size-mib 1024 --lookups 100000)
   set_tests_properties(direct_io_ple_bench PROPERTIES TIMEOUT 900)
+
+  if(Python3_FOUND AND SUB4_WITH_VULKAN)
+    add_test(NAME hub_download COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_hub.py $<TARGET_FILE:sub4> ${CMAKE_CURRENT_BINARY_DIR}/hub_test)
+    set_tests_properties(hub_download PROPERTIES TIMEOUT 300)
+  endif()
 
   if(Python3_FOUND)
     set(SUB4_FIXTURES ${CMAKE_CURRENT_BINARY_DIR}/fixtures)
@@ -190,6 +203,10 @@ if(SUB4_BUILD_TESTS AND SUB4_WITH_VULKAN AND Python3_FOUND)
               --vram-experts-kib 0 --dump ${SUB4_E2E}/repro_a.raw)
   sub4_logits(moe_repro_small_cache ${SUB4_E2E}/tiny_mix.sub4 ${SUB4_E2E}/tiny_mix.bin --kv f32 --tol 1e-3
               --vram-experts-kib 0 --ram-kib 700 --dump ${SUB4_E2E}/repro_b.raw)
+  sub4_logits(moe_repro_resized_cache ${SUB4_E2E}/tiny_mix.sub4 ${SUB4_E2E}/tiny_mix.bin --kv f32 --tol 1e-3
+              --vram-experts-kib 0 --resize-kib 700 --dump ${SUB4_E2E}/repro_c.raw)
+  add_test(NAME moe_repro_resized_bitwise COMMAND ${CMAKE_COMMAND} -E compare_files ${SUB4_E2E}/repro_a.raw ${SUB4_E2E}/repro_c.raw)
+  set_tests_properties(moe_repro_resized_bitwise PROPERTIES DEPENDS "moe_repro_big_cache;moe_repro_resized_cache" SKIP_RETURN_CODE 2)
   add_test(NAME moe_repro_bitwise COMMAND ${CMAKE_COMMAND} -E compare_files ${SUB4_E2E}/repro_a.raw ${SUB4_E2E}/repro_b.raw)
   set_tests_properties(moe_repro_bitwise PROPERTIES DEPENDS "moe_repro_big_cache;moe_repro_small_cache" SKIP_RETURN_CODE 2)  # 2: no files, references were skipped
   # Negative control: another model's weights must be rejected.

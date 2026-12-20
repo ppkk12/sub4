@@ -13,6 +13,7 @@
 
 #include "format/sub4_reader.h"
 #include "io/direct_io.h"
+#include "io/job_limits.h"
 #include "model/model_config.h"
 #include "model/split_moe.h"
 #include "util/thread_pool.h"
@@ -24,6 +25,9 @@ struct EngineOptions {
   uint32_t   ctx = 32768;
   uint32_t   batch = 32;                        // most tokens per forward step (prefill)
   uint64_t   vram_limit = vk::kVramBudgetBytes;
+  bool       scale_vram = false;                // discrete GPU with more memory: raise vram_limit to what Windows grants
+  uint64_t   ram_budget = io::kRamBudgetBytes;  // most the process may commit, see io::ram_budget_for
+  bool       adapt = false;                     // resize the expert cache while running as the free RAM changes
   static constexpr uint64_t kAuto = UINT64_MAX;
   uint64_t   vram_experts = kAuto;              // auto: 2,300 MiB on a discrete GPU, none on an integrated one, where
                                                 // the same RAM serves more experts in the adaptive RAM cache
@@ -36,7 +40,7 @@ struct EngineOptions {
   bool       profile = false;                   // GPU time per kernel (serializes the GPU work a little)
   // Physical RAM to leave free. The expert caches shrink to keep it: once Windows starts paging, its 4 KiB reads
   // saturate the SSD and expert reads take 10-20 times longer, which costs far more than a smaller cache.
-  uint64_t   free_ram = 1024ull << 20;
+  uint64_t   free_ram = 512ull << 20;
   bool       verify_crc = true;                 // CRC32 of everything loaded at start-up
   MoeOptions moe;
 };
@@ -70,6 +74,8 @@ class Engine {
   const MoeStats&     moe_stats() const { return moe_->stats(); }
   void                reset_stats() { st_ = {}; moe_->reset_stats(); prof_.clear(); }
   const vk::Profiler& profiler() const { return prof_; }
+  bool                resize_expert_cache(uint64_t bytes) { return moe_->cache().resize(bytes); }  // between evals
+  const EngineOptions& options() const { return opt_; }
   std::string         memory_report() const;
   const vk::Context&  context() const { return ctx_; }
   const vk::PingPong& ping_pong() const { return *pp_; }
@@ -97,6 +103,7 @@ class Engine {
   bool load_common(std::string* err);
   bool load_tables(std::string* err);
   void plan_memory();
+  void adapt_memory();
   void step(const int32_t* ids, uint32_t T, float* logits, bool all);
   void ple_vectors(const int32_t* ids, uint32_t T, float* out);
   void rope_table(uint32_t T, float* out) const;
@@ -137,7 +144,7 @@ class Engine {
   std::vector<int64_t>           ng_mult_, ng_size_, ng_off_;
   std::vector<int32_t>           hist_;       // the last ngram-1 token ids
   std::vector<int32_t>           undo_;       // hist_ and the tokens of the latest step, if it can be rewound
-  uint32_t                       pos_ = 0;
+  uint32_t                       pos_ = 0, adapt_in_ = 0;
   uint64_t                       slot_bytes_ = 0, ram_tables_ = 0;
 
   struct { // scratch arena (word offsets)

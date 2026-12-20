@@ -17,6 +17,10 @@ struct ChatRequest {
   uint32_t                 max_tokens = 0;  // 0: until the context is full
   uint32_t                 max_draft = 3;
   bool                     thinking = true;
+  std::vector<Json>        tools;           // {"type": "function", "function": {...}} each
+  bool                     must_call = false;       // the reply has to be a tool call ...
+  std::string              must_name;               // ... of this function, if not empty
+  bool                     one_call = false;        // end the reply after its first tool call
   Sampling                 sampling;
 };
 
@@ -32,7 +36,7 @@ struct ChatResult {
   ChatProgress  p;
   GenerateStats gen;
   uint32_t      prompt_tokens = 0;  // whole conversation; p.prompt_total of them were new
-  const char*   finish = "stop";    // "stop", "length" or "cancelled"
+  const char*   finish = "stop";    // "stop", "tool_calls", "length" or "cancelled"
 };
 
 class ChatSession {
@@ -41,7 +45,9 @@ class ChatSession {
   using OnText = std::function<void(bool reasoning, const std::string& utf8)>;
   using OnProgress = std::function<bool(const ChatProgress&)>;  // false cancels
   // Throws std::invalid_argument if the request cannot be served, std::runtime_error on engine errors.
-  ChatResult reply(const ChatRequest& q, const OnText& text, const OnProgress& progress);
+  // tool(i, call) reports the reply's i-th tool call once it is complete; its markup is not passed to text().
+  using OnTool = std::function<void(size_t i, const ToolCall&)>;
+  ChatResult reply(const ChatRequest& q, const OnText& text, const OnProgress& progress, const OnTool& tool = {});
   void reset();
 
  private:
@@ -51,6 +57,8 @@ class ChatSession {
   std::vector<int32_t>     done_;      // evaluated tokens
   std::vector<ChatMessage> history_;   // messages they stand for, our last reply included; empty if not continuable
   bool                     thinking_ = true;
+  std::vector<std::string> tools_;     // offered in the evaluated prompt
+  std::vector<int32_t>     tail_;      // end of our last reply that was not evaluated
 };
 
 }  // namespace sub4

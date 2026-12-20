@@ -23,7 +23,8 @@
 namespace sub4 {
 
 struct MoeOptions {
-  uint64_t ram_expert_bytes = 3072ull << 20;  // upper limit; the engine lowers it to what the RAM allows
+  uint64_t ram_expert_bytes = UINT64_MAX;  // upper limit; the engine lowers it to what the RAM allows
+  uint64_t ram_expert_max = 0;             // what the cache may grow to while running (set by the engine)
   bool     lookahead = true;
   bool     verify_crc = true;
   bool     cpu_int16 = true;          // false: float CPU kernels, for strict comparison with the reference
@@ -39,6 +40,7 @@ struct MoeOptions {
   float    top_p = 1.0f, cache_bias = 0.0f;
   uint32_t min_active = 4;
   std::string trace;                  // append the routing of every (layer, token) to this file, see SplitMoe::trace
+  bool     lock_ram = false;          // keep the RAM cache in physical memory
   int64_t  max_pinned = -1;           // tests: cap the pinned set to exercise the LFU path
 };
 
@@ -81,6 +83,7 @@ class SplitMoe {
   uint32_t        pinned() const { return n_pinned_; }
   uint32_t        lfu_slots() const { return static_cast<uint32_t>(lfu_.size()); }
   const io::ExpertCache& cache() const { return *cache_; }
+  io::ExpertCache&       cache() { return *cache_; }
 
  private:
   using Uses = std::vector<std::pair<uint32_t, float>>;    // (token, routing weight)

@@ -2,6 +2,8 @@
 #define NOMINMAX
 #endif
 #include <winsock2.h>
+#include <windows.h>
+#include <shellapi.h>
 #include <ws2tcpip.h>
 #include <io.h>
 
@@ -9,8 +11,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <ctime>
+#include <deque>
 #include <map>
 #include <mutex>
 #include <stdexcept>
@@ -18,6 +22,7 @@
 
 #include "io/job_limits.h"
 #include "util/json.h"
+#include "web_index.h"
 
 namespace sub4 {
 namespace {
@@ -26,16 +31,9 @@ constexpr double kMiB = 1048576.0;
 
 struct HttpError { int code; std::string msg; };
 
-std::string quote(const std::string& s) {
-  std::string o = "\"";
-  char b[8];
-  for (unsigned char c : s) {
-    if (c == '"' || c == '\\') { o += '\\'; o += char(c); }
-    else if (c == '\n') o += "\\n";
-    else if (c < 0x20) { std::snprintf(b, sizeof b, "\\u%04x", c); o += b; }
-    else o += char(c);
-  }
-  return o + '"';
+std::string quote(const std::string& s) { return Json::quote(s); }
+std::string call_json(const ToolCall& c) {
+  return "{\"id\":" + quote(c.id) + ",\"type\":\"function\",\"function\":{\"name\":" + quote(c.name) + ",\"arguments\":" + quote(c.arguments) + "}}";
 }
 
 struct Request { std::string method, path, body; std::map<std::string, std::string> head; };
@@ -64,11 +62,11 @@ class Conn {
     if (ok_ && select(0, &r, nullptr, nullptr, &now) > 0 && recv(s_, &c, 1, MSG_PEEK) <= 0) ok_ = false;
     return ok_;
   }
-  bool reply(int code, const std::string& body, const char* type = "application/json") {
+  bool reply(int code, const std::string& body, const char* type = "application/json", const char* head = "") {
     const char* text = code == 200 ? "OK" : code == 400 ? "Bad Request" : code == 403 ? "Forbidden" : code == 404 ? "Not Found" :
                        code == 405 ? "Method Not Allowed" : code == 413 ? "Content Too Large" : code == 415 ? "Unsupported Media Type" : "Internal Server Error";
     return send("HTTP/1.1 " + std::to_string(code) + " " + text + "\r\nContent-Type: " + type + "\r\nContent-Length: " +
-                std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body);
+                std::to_string(body.size()) + "\r\nConnection: close\r\n" + head + "\r\n" + body);
   }
   Request read() {
     std::string d;
@@ -146,6 +144,11 @@ class Server {
         complete(c, q.body);
       } else if (q.path == "/v1/models") {
         c.reply(200, "{\"object\":\"list\",\"data\":[{\"id\":" + quote(o_.model) + ",\"object\":\"model\",\"created\":0,\"owned_by\":\"local\"}]}");
+      } else if (q.path == "/") {
+        // Self-contained page: it may talk to this server only, and no other site may frame it.
+        c.reply(200, std::string(reinterpret_cast<const char*>(web_index), sizeof web_index), "text/html; charset=utf-8",
+                "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; connect-src 'self'; "
+                "base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n");
       } else if (q.path == "/status") {
         c.reply(200, status());
       } else {
@@ -162,12 +165,26 @@ class Server {
   static std::string error(const std::string& m, const char* type) {
     return "{\"error\":{\"message\":" + quote(m) + ",\"type\":\"" + type + "\",\"param\":null,\"code\":null}}";
   }
-  struct Live { const char* state = "idle"; ChatProgress p; uint64_t requests = 0; };
+  // now_tok_s, hit, ssd: over the last few seconds, -1 = nothing measured yet
+  struct Live { const char* state = "idle"; ChatProgress p; uint64_t requests = 0; double now_tok_s = 0, hit = -1, ssd = 0; };
+  struct Mark { double s = 0; uint32_t tokens = 0; uint64_t disk = 0, from_disk = 0, routed = 0; };
 
   void show(const ChatProgress& p, const char* state) {
+    // Called by the thread that runs the engine, so its counters can be read here.
+    const MoeStats& m = e_.moe_stats();
+    const Mark now{std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(), p.generated, e_.moe().cache().disk_bytes(), m.cpu_disk, m.routed};
+    if (p.generated < 2) marks_.clear();
+    marks_.push_back(now);
+    while (marks_.size() > 2 && now.s - marks_[1].s > 3) marks_.pop_front();
+    const Mark& a = marks_.front();
     std::lock_guard<std::mutex> g(live_mu_);
     live_.p = p;
     live_.state = state;
+    if (const double dt = now.s - a.s; dt > 0 && now.routed > a.routed) {
+      live_.now_tok_s = (now.tokens - a.tokens) / dt;
+      live_.hit = 100.0 * (1 - double(now.from_disk - a.from_disk) / double(now.routed - a.routed));
+      live_.ssd = double(now.disk - a.disk) / kMiB / dt;
+    }
   }
   std::string status() {
     Live l;
@@ -176,10 +193,10 @@ class Server {
     char b[512];
     std::snprintf(b, sizeof b,
                   "{\"state\":\"%s\",\"requests\":%llu,\"prompt_tokens\":%u,\"prompt_total\":%u,\"generated_tokens\":%u,\"tok_s\":%.2f,\"prompt_tok_s\":%.2f,"
-                  "\"vram_mib\":%.0f,\"vram_limit_mib\":%.0f,\"ram_mib\":%.0f,\"ram_limit_mib\":%.0f,\"free_ram_mib\":%.0f}",
+                  "\"now_tok_s\":%.2f,\"cache_hit_pct\":%.1f,\"ssd_mib_s\":%.0f,\"vram_mib\":%.0f,\"vram_limit_mib\":%.0f,\"ram_mib\":%.0f,\"ram_limit_mib\":%.0f,\"free_ram_mib\":%.0f}",
                   l.state, (unsigned long long)l.requests, l.p.prompt_done, l.p.prompt_total, l.p.generated, l.p.tok_s(),
-                  rate(l.p.prompt_done, l.p.prompt_s), e_.context().vram_peak() / kMiB, e_.context().vram_limit() / kMiB, m.private_commit / kMiB,
-                  io::kRamBudgetBytes / kMiB, m.avail_phys / kMiB);
+                  rate(l.p.prompt_done, l.p.prompt_s), l.now_tok_s, l.hit, l.ssd, e_.context().vram_peak() / kMiB, e_.context().vram_limit() / kMiB, m.private_commit / kMiB,
+                  e_.options().ram_budget / kMiB, m.avail_phys / kMiB);
     return b;
   }
   static double rate(uint32_t n, double s) { return s > 0 ? n / s : 0; }
@@ -191,18 +208,55 @@ class Server {
     std::fflush(stdout);
   }
 
+  static void parse_tools(const Json& j, ChatRequest& q) {
+    for (const Json& t : j["tools"].arr) {
+      if (t.string("type", "function") != "function" || t["function"].string("name", "").empty())
+        throw HttpError{400, "only tools of type function, with a name, are supported"};
+      Json x = t;
+      if (t["type"].is_null()) {  // the model expects the complete form
+        x = Json{};
+        x.type = Json::Obj;
+        x.keys = {"type", "function"};
+        x.obj["type"].type = Json::Str;
+        x.obj["type"].str = "function";
+        x.obj["function"] = t["function"];
+      }
+      q.tools.push_back(std::move(x));
+    }
+    const Json& c = j["tool_choice"];
+    if (c.type == Json::Str) {
+      if (c.str != "auto" && c.str != "none" && c.str != "required") throw HttpError{400, "tool_choice must be auto, none, required or a function"};
+      if (c.str == "none") q.tools.clear();
+      q.must_call = c.str == "required";
+    } else if (c.type == Json::Obj) {
+      q.must_call = true;
+      q.must_name = c["function"].string("name", c.string("name", ""));
+      if (std::none_of(q.tools.begin(), q.tools.end(), [&](const Json& t) { return t["function"].string("name", "") == q.must_name; }))
+        throw HttpError{400, "tool_choice names a function that is not in tools"};
+    }
+    if (q.must_call && q.tools.empty()) throw HttpError{400, "tool_choice needs tools"};
+    const Json& p = j["parallel_tool_calls"];
+    q.one_call = (p.type == Json::Bool && !p.b) || !q.must_name.empty();
+  }
+
   ChatRequest parse(const Json& j) const {
     ChatRequest q;
     q.thinking = o_.thinking;
     q.sampling = o_.sampling;
     q.max_draft = o_.max_draft;
-    if (!j["tools"].arr.empty()) throw HttpError{400, "tools are not supported"};
+    parse_tools(j, q);
     if (j.number("n", 1) != 1) throw HttpError{400, "only n = 1 is supported"};
     for (const Json& m : j["messages"].arr) {
-      ChatMessage x{m.string("role", ""), m.string("content", ""), m.string("reasoning_content", "")};
+      ChatMessage x{m.string("role", ""), m.string("content", ""), m.string("reasoning_content", m.string("reasoning", "")), {}, m.string("tool_call_id", "")};
       for (const Json& p : m["content"].arr) {
         if (p.string("type", "") != "text") throw HttpError{400, "only text content is supported"};
         x.content += p.string("text", "");
+      }
+      for (const Json& t : m["tool_calls"].arr) {
+        const Json& f = t["function"];
+        // The API has the arguments as text; some clients send the object itself.
+        x.tool_calls.push_back({t.string("id", ""), f.string("name", ""), f["arguments"].type == Json::Obj ? f["arguments"].dump() : f.string("arguments", "")});
+        if (x.tool_calls.back().name.empty()) throw HttpError{400, "a tool call needs function.name"};
       }
       q.messages.push_back(std::move(x));
     }
@@ -236,11 +290,18 @@ class Server {
     { std::lock_guard<std::mutex> g(live_mu_); id = ++live_.requests; }
     const std::string head = "{\"id\":\"chatcmpl-" + std::to_string(std::time(nullptr)) + "-" + std::to_string(id) + "\",\"object\":\"chat.completion" +
                              (stream ? ".chunk" : "") + "\",\"created\":" + std::to_string(std::time(nullptr)) + ",\"model\":" + quote(o_.model);
+    using Clock = std::chrono::steady_clock;
     bool started = false;
+    Clock::time_point sent = Clock::now();
+    auto event = [&](const std::string& s) { c.send(s + "\n\n"); sent = Clock::now(); };
     auto chunk = [&](const std::string& delta, const std::string& finish) {
-      if (!started) c.send("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
+      event("data: " + head + ",\"choices\":[{\"index\":0,\"delta\":" + delta + ",\"finish_reason\":" + finish + "}]}");
+    };
+    auto start = [&] {
+      if (started) return;
       started = true;
-      c.send("data: " + head + ",\"choices\":[{\"index\":0,\"delta\":" + delta + ",\"finish_reason\":" + finish + "}]}\n\n");
+      c.send("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
+      chunk("{\"role\":\"assistant\",\"content\":\"\"}", "null");
     };
     double shown = 0;
     ChatResult r;
@@ -248,13 +309,19 @@ class Server {
     try {
       r = chat_.reply(q, [&](bool reasoning, const std::string& t) {
         if (!stream) return;
-        if (!started) chunk("{\"role\":\"assistant\",\"content\":\"\"}", "null");
         chunk(std::string(reasoning ? "{\"reasoning_content\":" : "{\"content\":") + quote(t) + "}", "null");
       }, [&](const ChatProgress& p) {
         show(p, p.prompt_done < p.prompt_total ? "prompt" : "generating");
+        if (stream) {
+          start();
+          // A long prompt or tool call sends nothing for minutes, and clients give up on a silent connection.
+          if (Clock::now() - sent > std::chrono::seconds(5)) event(": prompt " + std::to_string(p.prompt_done) + "/" + std::to_string(p.prompt_total) + ", answer " + std::to_string(p.generated));
+        }
         const double t = p.prompt_s + p.generate_s;
         if (console_ && t - shown > 0.5) { shown = t; log(p, false); }
         return c.alive();
+      }, [&](size_t i, const ToolCall& t) {
+        if (stream) chunk("{\"tool_calls\":[{\"index\":" + std::to_string(i) + "," + call_json(t).substr(1) + "]}", "null");
       });
     } catch (const std::invalid_argument& x) {
       throw HttpError{400, x.what()};
@@ -272,13 +339,15 @@ class Server {
                   r.prompt_tokens, r.p.generated, r.prompt_tokens + r.p.generated, r.prompt_tokens - r.p.prompt_total);
     const std::string finish = std::string("\"") + r.finish + "\"";
     if (stream) {
-      if (!started) chunk("{\"role\":\"assistant\",\"content\":\"\"}", "null");
+      start();
       chunk("{}", finish);
       if (usage) c.send("data: " + head + ",\"choices\":[],\"usage\":" + u + "}\n\n");
       c.send("data: [DONE]\n\n");
       return;
     }
-    std::string msg = "{\"role\":\"assistant\",\"content\":" + quote(r.reply.content);
+    std::string msg = "{\"role\":\"assistant\",\"content\":" + (r.reply.content.empty() && !r.reply.tool_calls.empty() ? "null" : quote(r.reply.content));
+    for (size_t i = 0; i < r.reply.tool_calls.size(); ++i) msg += (i ? "," : ",\"tool_calls\":[") + call_json(r.reply.tool_calls[i]);
+    if (!r.reply.tool_calls.empty()) msg += "]";
     if (!r.reply.reasoning.empty()) msg += ",\"reasoning_content\":" + quote(r.reply.reasoning);
     c.reply(200, head + ",\"choices\":[{\"index\":0,\"message\":" + msg + "},\"finish_reason\":" + finish + "}],\"usage\":" + u + "}");
   }
@@ -289,6 +358,7 @@ class Server {
   std::mutex         engine_mu_, live_mu_;
   const bool         console_ = _isatty(_fileno(stdout)) != 0;  // progress lines only where a person sees them
   Live               live_;
+  std::deque<Mark>   marks_;  // engine thread only
 };
 }  // namespace
 
@@ -308,9 +378,10 @@ int serve(Engine& e, const ChatFormat& f, const ServeOptions& o) {
     WSACleanup();
     return 1;
   }
-  std::printf("listening on http://127.0.0.1:%u/v1 (status: /status, Ctrl+C ends)\n", o.port);
+  std::printf("chat page: http://127.0.0.1:%u/\nAPI:       http://127.0.0.1:%u/v1 (status: /status, Ctrl+C ends)\n", o.port, o.port);
   std::fflush(stdout);
   Server s(e, f, o);
+  if (o.open_browser) ShellExecuteW(nullptr, L"open", (L"http://127.0.0.1:" + std::to_wstring(o.port) + L"/").c_str(), nullptr, nullptr, SW_SHOWNORMAL);
   std::atomic<int> open{0};
   for (;;) {
     const SOCKET c = accept(l, nullptr, nullptr);
