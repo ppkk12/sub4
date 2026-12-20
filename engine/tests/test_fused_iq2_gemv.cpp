@@ -389,6 +389,20 @@ int main(int argc, char** argv) {
     std::printf("  over-budget request of %.0f MiB -> %s\n", over / double(MiB), refused ? why.c_str() : "ALLOCATED");
     check(refused, "allocation beyond the budget is refused (no silent spill to shared memory)");
   }
+  {  // other programs shrink the OS budget below what Sub4 holds: a warning on integrated GPUs, refused on discrete ones
+    ContextOptions o;
+    o.os_budget_for_test = 1 * MiB;
+    o.vram_limit = 64 * MiB;
+    Context c2;
+    Buffer b, b2;
+    std::string why;
+    check(c2.init(o, &why), "second context");
+    const bool ok = c2.alloc(16 * MiB, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, Placement::DeviceLocal, b, &why);
+    check(ok == c2.integrated(), "over the OS budget: allowed on an integrated GPU only");
+    if (ok) c2.assert_vram_budget("test");  // would end the process
+    check(!c2.alloc(64 * MiB, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, Placement::DeviceLocal, b2, &why), "the Sub4 limit still holds then");
+    if (ok) c2.free(b);
+  }
   std::printf("%s (%d failure%s)\n", fails ? "FAILED" : "ALL PASSED", fails, fails == 1 ? "" : "s");
   return fails ? 1 : 0;
 }

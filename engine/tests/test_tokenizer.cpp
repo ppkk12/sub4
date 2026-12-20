@@ -12,6 +12,38 @@
 
 using namespace sub4;
 
+// Replies cut into pieces of every size must give the same text and calls, with the values typed by the schema.
+static size_t tool_parser_errors() {
+  Json tools, want;
+  const std::string spec = R"([{"type":"function","function":{"name":"f","parameters":{"properties":{"s":{"type":"string"},"i":{"type":"integer"},
+    "n":{"type":["null","number"]},"o":{"anyOf":[{"type":"null"},{"type":"object"}]},"e":{"enum":["1","2"]},"b":{"type":"boolean"}}}}}])";
+  Json::parse(spec, tools, nullptr);
+  struct Case { std::string in, text, name, args; size_t calls; };
+  const std::string open = "<tool_call>\n<function=f>\n", close = "</function>\n</tool_call>";
+  auto p = [](const std::string& k, const std::string& v) { return "<parameter=" + k + ">\n" + v + "\n</parameter>\n"; };
+  const std::vector<Case> cases = {
+      {"Hi <tool" + std::string(" x ") + open + p("s", "12") + p("i", "7.0") + p("n", "1.50") + p("o", "{\"a\": [1,2]}") + p("e", "1") + p("b", "true") + p("z", "[1]") + close,
+       "Hi <tool x ", "f", R"({"s": "12", "i": 7, "n": 1.5, "o": {"a": [1, 2]}, "e": "1", "b": true, "z": [1]})", 1},
+      {open + p("s", "a\n\n<parameter=i>  \n日本\\\"") + p("i", "seven") + p("b", "1") + close + "\n" + open + close, "\n", "f", "", 2},
+      {open + p("s", "") + p("i", "012") + p("i", "-3") + close, "", "f", R"({"s": "", "i": -3})", 1},
+      {open + p("s", "never finished"), open + p("s", "never finished"), "", "", 0},
+      {"<tool_call>\n{\"name\": 1}\n</tool_call>ok", "<tool_call>\n{\"name\": 1}\n</tool_call>ok", "", "", 0},
+      {"plain <b> text <", "plain <b> text <", "", "", 0}};
+  size_t bad = 0;
+  for (const Case& c : cases)
+    for (size_t step = 1; step <= c.in.size(); ++step) {
+      ToolParser t(tools.arr);
+      std::string text;
+      for (size_t i = 0; i < c.in.size(); i += step) text += t.push(c.in.substr(i, step));
+      text += t.finish();
+      const bool ok = text == c.text && t.calls.size() == c.calls && (!c.calls || (t.calls[0].name == c.name && !t.calls[0].id.empty())) && (c.args.empty() || t.calls[0].arguments == c.args);
+      if (!ok && ++bad <= 3) std::printf("tool parser, step %zu: text [%s], %zu calls, %s\n", step, text.c_str(), t.calls.size(), t.calls.empty() ? "" : t.calls[0].arguments.c_str());
+      if (c.calls && tool_call_body(t.calls[0]).rfind("<function=f>\n", 0) != 0) ++bad;
+    }
+  std::printf("tool parser: %zu errors\n", bad);
+  return bad;
+}
+
 int main(int argc, char** argv) {
   if (argc < 3) return 2;
   std::ifstream f(argv[2], std::ios::binary), c(std::string(argv[2]) + ".chat.json", std::ios::binary);
@@ -63,16 +95,22 @@ int main(int argc, char** argv) {
     const bool th = x["thinking"].b;
     std::vector<int32_t> got, want;
     for (const Json& v : x["ids"].arr) want.push_back(static_cast<int32_t>(v.num));
-    fmt.begin(got, th);
+    std::vector<std::string> tools;
+    for (const Json& v : x["tools"].arr) tools.push_back(v.dump());
+    fmt.begin(got, th, tools);
+    std::vector<ChatMessage> msgs;
     for (const Json& m : x["messages"].arr) {
       std::string text = m.string("content", "");
       for (const Json& p : m["content"].arr) text += p.string("text", "");
-      fmt.add(got, {m.string("role", ""), text, m.string("reasoning_content", "")}, th);
+      msgs.push_back({m.string("role", ""), text, m.string("reasoning_content", ""), {}, m.string("tool_call_id", "")});
+      for (const Json& v : m["tool_calls"].arr) msgs.back().tool_calls.push_back({v.string("id", ""), v["function"].string("name", ""), v["function"].string("arguments", "")});
     }
+    for (const ChatMessage& m : ChatFormat::in_call_order(msgs)) fmt.add(got, m, th);
     fmt.open_reply(got, th);
     wrong += got != want;
   }
   std::printf("%zu chats: %zu differ from the model's template\n", chats.arr.size(), wrong);
+  wrong += tool_parser_errors();
   const bool ok = n && !bad && !back && !leak && !wrong && !chats.arr.empty();
   std::printf("%s\n", ok ? "PASS" : "FAIL");
   return ok ? 0 : 1;

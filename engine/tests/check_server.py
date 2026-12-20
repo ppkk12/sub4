@@ -72,6 +72,42 @@ def main() -> int:
         s, a = call("POST", url, {"messages": [{"role": "user", "content": "2+2?"}], "temperature": 0, "max_tokens": 12})
         check("reasoning is separate", s == 200 and bool(a["choices"][0]["message"].get("reasoning_content")), repr(a["choices"][0]["message"]))
 
+        # Function calling, the way agents use it: call, result, answer.
+        tools = [{"type": "function", "function": {"name": "get_weather", "description": "Current weather of a city", "parameters": {
+                     "type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "integer"}}, "required": ["city", "days"]}}},
+                 {"type": "function", "function": {"name": "read_file", "description": "Read a text file", "parameters": {
+                     "type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}}]
+        talk = [{"role": "user", "content": "What will the weather be in Paris for the next 3 days? Use the tool."}]
+        s, a = call("POST", url, {"messages": talk, "tools": tools, **base})
+        m = a["choices"][0]["message"] if s == 200 else {}
+        calls = m.get("tool_calls") or [{"function": {"name": "", "arguments": "{}"}}]
+        args = json.loads(calls[0]["function"]["arguments"])
+        check("tool call", calls[0]["function"]["name"] == "get_weather" and args.get("city") == "Paris" and args.get("days") == 3 and
+              a["choices"][0]["finish_reason"] == "tool_calls" and "<tool_call>" not in (m.get("content") or ""), str(a)[:400])
+        talk += [m, {"role": "tool", "tool_call_id": calls[0].get("id"), "content": json.dumps({"forecast": ["rain", "rain", "snow"]})}]
+        s, a = call("POST", url, {"messages": talk, "tools": tools, **base})
+        text = (a["choices"][0]["message"].get("content") or "") if s == 200 else str(a)
+        check("answer from the tool result", "rain" in text.lower() and "snow" in text.lower(), repr(text))
+        use = a["usage"]
+        check("only the tool result was evaluated", use["prompt_tokens"] - use["prompt_tokens_details"]["cached_tokens"] < 40, str(use))
+
+        s, r = call("POST", url, {"messages": [{"role": "user", "content": "Show me the file notes/todo.txt"}], "tools": tools, "tool_choice": "required",
+                                  "parallel_tool_calls": False, "stream": True, **base}, raw=True)
+        events = [x[6:] for x in r.read().decode("utf-8").split("\n\n") if x.startswith("data: ")]
+        delta = [c for x in events[:-1] for c in json.loads(x)["choices"]]
+        got = [t for c in delta for t in c["delta"].get("tool_calls", [])]
+        check("streamed call, tool_choice required", s == 200 and len(got) == 1 and got[0]["index"] == 0 and got[0]["function"]["name"] == "read_file" and
+              json.loads(got[0]["function"]["arguments"]) == {"path": "notes/todo.txt"} and delta[-1]["finish_reason"] == "tool_calls", str(got))
+        s, a = call("POST", url, {"messages": [{"role": "user", "content": "I live in Osaka."}], "tools": tools, "temperature": 0, "max_tokens": 250,
+                                  "tool_choice": {"type": "function", "function": {"name": "get_weather"}}})
+        m = a["choices"][0]["message"] if s == 200 else {}
+        check("named function after reasoning", [c["function"]["name"] for c in m.get("tool_calls", [])] == ["get_weather"] and bool(m.get("reasoning_content")), str(a)[:500])
+        s, a = call("POST", url, {"messages": ask, "tools": tools, "tool_choice": "none", **base})
+        check("tool_choice none", s == 200 and "tool_calls" not in a["choices"][0]["message"], str(a)[:200])
+        check("unknown function in tool_choice", call("POST", url, {"messages": ask, "tools": tools, "tool_choice": {"type": "function", "function": {"name": "x"}}})[0] == 400)
+        check("broken call arguments", call("POST", url, {"messages": ask + [{"role": "assistant", "content": None, "tool_calls": [
+            {"id": "1", "type": "function", "function": {"name": "f", "arguments": "{oops"}}]}]})[0] == 400)
+
         # A client that hangs up must free the engine.
         c = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
         c.request("POST", url, json.dumps({"messages": [{"role": "user", "content": "Write a long story."}], "stream": True, "temperature": 0}),

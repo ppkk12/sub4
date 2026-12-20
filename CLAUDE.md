@@ -30,6 +30,8 @@ Qwen4-35B-A3B（35B MoE + 20.5B N-gram PLE + 2B MTP、40 層、256 experts、act
   Sub4 自身の確保合計が 3,584 MiB を超えたら **assert で止める**（`engine/src/vk/vk_context.*` の `VramBudget`）。
 - 内蔵 GPU（Intel Iris Xe など）は DEVICE_LOCAL ヒープ自体がシステム RAM 上にある。
   この場合 VRAM 予算は RAM 予算と二重計上になるので、起動時に `VkPhysicalDeviceType` を見て警告を出す。
+  OS の `heapBudget` はほかのアプリの都合で縮むので、内蔵 GPU で超えたときは 1 回だけ警告して続ける
+  （逃げる先も同じシステム RAM のため）。単体 GPU では止める。3,584 MiB の上限はどちらでも止める。
 
 ### 1.2 システム RAM 上限（8GB-PC モード）: `<= 4,608 MiB`（4.5 GiB）
 
@@ -79,14 +81,16 @@ packer/                   オフライン変換（Python、クライアントに
 engine/                   クライアント側（C++20 / Vulkan）
   CMakeLists.txt
   include/sub4/           公開ヘッダ（sub4_format.h は packer/sub4_format.py と同じ定義）
-  src/io/                 Direct I/O・リングバッファ・PLE ルックアップ
+  src/io/                 Direct I/O・リングバッファ・PLE ルックアップ、Hugging Face からの取得（hub）
   src/vk/                 Vulkan ローダー・コンテキスト・VRAM 予算監視
   src/format/             .sub4 リーダー
   src/cpu/                AVX2 の GEMV（全量子化型）と GPU 用レイアウトへの変換
   src/model/              config の解釈、forward 本体（engine）、Hybrid Split-MoE（split_moe）、生成ループ（generate）、
                           Prompt Lookup、会話の続きだけを計算する ChatSession
-  src/text/               トークナイザ（tokenizer.json を直接読む）とチャット形式
+  src/text/               トークナイザ（tokenizer.json を直接読む）、チャット形式、関数呼び出しの解析（tool_calls）
   src/server/             OpenAI 互換 HTTP サーバー（Winsock、127.0.0.1 のみ）
+  web/index.html          チャット画面（1 ファイル。ビルド時に cmake/embed.cmake で exe に埋め込む）
+  package.ps1             配布用の sub4-win-x64.zip を作る
   src/util/               JSON、スレッドプール
   shaders/                GLSL 計算シェーダー（ビルド時に SPIR-V へ変換して exe に埋め込む）
   tests/                  単体テストとベンチマーク
@@ -414,7 +418,7 @@ Prompt Lookup（`model/prompt_lookup.h`）: 直前 6 トークンが会話の中
   HF tokenizers と 11,302 文（51.5 万トークン）、チャットテンプレートと 10 会話で、ID が完全一致。
   利用者の文章に書かれた `<|im_end|>` などは、制御トークンにならず普通の文字として扱う。
 - `sub4 chat`: 対話。`sub4 serve`: `POST /v1/chat/completions`（通常 / ストリーム）、`GET /v1/models`、`GET /status`（tok/s、VRAM、RAM）。
-  会話の続きなら新しい分だけを計算する。同時に計算するのは 1 会話。`tools`、画像、`n > 1` は未対応で 400 を返す。
+  会話の続きなら新しい分だけを計算する。同時に計算するのは 1 会話。画像と `n > 1` は未対応で 400 を返す（`tools` は下記 v1.0 で対応）。
 - 待ち受けは 127.0.0.1 のみ。Web ページから使われないよう、`Host` と `Content-Type: application/json` を確かめ、CORS は許可しない。
 - 実機での確認は `python engine/tests/check_server.py <sub4.exe> models/model.sub4`（ctest には入れていない）。
 
@@ -523,6 +527,67 @@ llama.cpp b13435（Vulkan 版）+ `unsloth/Qwen4-35B-A3B-GGUF` UD-IQ2_XXS（21.8
 - エキスパートの GPU への一括送信は実装済み（`SplitMoe::run`。固定ピンと LFU の分）。内蔵 GPU で RAM のエキスパートも GPU に回す案は、
   CPU の計算 41 ms が約 23 ms になる見積もりで、得は最大 18 ms、そこから並べ替えの時間が引かれる。机上の値で、実装はしていない。
 
+#### モデルファイルの断片化（2026-12-19、測定 PC）
+- **手元の v2 パックは 379,848 個の断片に分かれている**（空きの少ないディスクへダウンロードしたため。v1 は 1 エキスパートにつきほぼ 1 断片だった）。
+  64 MiB の順読みの速度は断片の多さに対応する: 1 MiB あたり 0〜1 個の場所で約 1,000 MiB/s、40〜77 個の場所で 95〜230 MiB/s。
+  ファイル全体からの 1 MiB ランダム読みは 292〜381 MiB/s、断片の少ない先頭 2 GiB の中だけなら約 840 MiB/s。
+- このファイルでの内訳（3 文章 × 48 トークン、キャッシュ自動、空きメモリが少ない状態）: 340〜395 ms / トークンのうち SSD 待ち 227〜277 ms、
+  GPU 約 53 ms、CPU エキスパートの計算 約 29 ms（gate+up 約 20、down 約 7）、lm_head 約 9 ms、ルーティング 約 6 ms。
+  SSD 待ちは 1 MiB あたり約 1.5〜1.9 ms で、v1 のときの約 0.45 ms の 3〜4 倍。
+- CPU エキスパートの計算をわざと 2 倍・3 倍にしても、1 トークンの時間は 625 / 638 / 597 ms で差が出ない（キャッシュ 128 MiB、各 4 回）。
+  SSD 待ちに隠れるため。GPU との分担や融合カーネルの効果は、断片化を直してから測ること。
+- 空き領域も断片化していて（5 GiB の確保が 11,313 断片、最大 5 MiB）、ファイルを書き直すだけでは直らない。
+  速度を測る前に `fsutil file queryExtents <ファイル> csv` の行数を確かめること。比較に使った GGUF の断片の数は調べていない。
+
+#### v1.0: `tools`・チャット画面・`sub4 run`（2026-12-19）
+- **`tools`**（`text/tool_calls.*`）: 形式は公式の `encoding_qwen4.py` / `qwen4_detector.py` に合わせた。断片ごとに別々にトークン化するので、
+  1 本の文字列にまとめると ID が変わる。引数はスキーマの型で読み、合わなければ文字列のまま返す。途中で切れた呼び出しは、本文としてそのまま返す。
+  `tool_choice` の `required` / 関数名は、`<tool_call>\n<function` までをモデルの代わりに書いて強制する（思考があるときは `</think>` の後）。
+  `Json` はキーの順序と数値の書き方を保ち、`dump()` は Python の `json.dumps(ensure_ascii=False)` と同じ文字列になる。
+  実モデルで、呼び出し → 結果 → 回答、ストリーム、`required`、関数の指定、`none` を確認（`check_server.py`）。OpenAI の Python SDK や Cline などの実物では未確認。
+- 入力の処理は毎秒 5〜6 トークン（断片化したファイルで測定）。長い指示を送るエージェントは最初の応答が遅い。接続が切れないよう、ストリームでは 5 秒ごとにコメント行を送る。
+- **チャット画面**（`GET /`）: 外部への通信なし（CSP で自分のサーバーだけに制限）。モデルの出力はテキストノードとしてだけ置く。
+  `/status` に `now_tok_s`、`cache_hit_pct`、`ssd_mib_s`（直近 3 秒ほど）を足した。
+- **`sub4 run OWNER/REPO`**（`io/hub.*`）: WinHTTP で取得し、HF が公開する SHA-256 と照合する（チャンクごとの CRC は、これまでどおりエンジンが読むときに確かめる）。
+  最初のコミットに固定し、256 MiB ごとに進み具合を記録して再開する。容量は先に全部確保し、NTFS 圧縮はそのファイルだけ外す。
+  2 MiB に 1 個より多い断片に分かれていたら警告する。`ctest` の `hub_download` が、切断・強制終了・破損・圧縮フォルダを手元の偽サーバーで確かめる。
+
+#### v1.0: 高速化 3 案の計測（2026-12-19、採用なし）
+SSD の影響を除くため、実寸の骨組み（v2 パックの形、読み出しゼロ、RAM のキャッシュ 600 MiB）で測った。SSD 以外の時間は約 89 ms / トークン
+（GPU 待ち 50、MoE 27、lm_head 7）で、SSD 待ちがなければ約 11 tok/s。
+| 案 | 結果 |
+|---|---|
+| 内蔵 GPU にもエキスパートを分担（0 / 55 / 96%） | 11.2 / 11.5 / 10.2 tok/s（各 2 回）。最良でも +3% |
+| gate/up と SiLU の融合（CPU） | MoE の中央値 26.7 → 27.3 ms（交互に 5 組）。差なし |
+| GPU のエキスパートを 1 回でまとめて送る | 実装済み。内蔵 GPU の既定では GPU のエキスパートがないので関係しない |
+- 分担の +3% は、全部がすでに GPU 側に載っていて入れ替えがない場合の値。実際には RAM を分け合う分だけキャッシュの当たりが減るので採らない。
+- 骨組みのルーティングは毎回同じ 8 個になる。計算量は実モデルと同じでも、キャッシュの当たり方は別物。
+
+#### v1.0: 下位エキスパートの一部を 3bit に戻す案（2026-12-19、Modal H200、採用なし）
+下位 60% のエキスパートを、選んだ層だけ IQ2_P から Q3_0（どちらも Hadamard + GPTQ）に替えた。v2 パックの構成が基準。
+48 文章 × 1,024 トークン（`compare_quality.py --edge`。ΔNLL の標準誤差は 0.003〜0.004）と短い事実質問 48 問:
+| 3bit にした層 | 増えるサイズ（見積もり） | PPL | KL | 先頭一致 | 事実質問 |
+|---|---|---|---|---|---|
+| なし（v2） | — | +1.4% | 0.136 | 87.1% | 46 |
+| 最初の 3 層 + 最後の 3 層 | 約 0.5 GiB | +0.8% | 0.129 | 87.4% | 48 |
+| 最初の 6 層 / 最後の 6 層 | 約 0.5 GiB | +1.4 / +0.9% | 0.134 / 0.125 | 87.2 / 87.5% | 46 / 47 |
+| KL の減りが大きい 6 / 7 / 13 層 | 約 0.5 / 0.5 / 1.0 GiB | +1.1 / +1.2 / +1.0% | 0.123 / 0.122 / 0.111 | 87.5 / 87.5 / 87.9% | 47 / 47 / 47 |
+| 重要度の大きい 6 層 | 約 0.5 GiB | +0.9% | 0.125 | 87.6% | 48 |
+| 全層 | 約 3 GiB | +0.5% | 0.095 | 88.8% | 48 |
+
+- **全層を 3bit にしても先頭一致 89% に届かない。** 6 層では +0.3〜0.5 ポイント。基準（89% 以上かつ PPL +1.0% 以下）を満たす案はなく、v1.0 は v2 パックのまま。
+- 事実質問の 1〜2 問の差はばらつきの範囲（v2 と同じ構成が、前回 47、今回 46）。端の層が特に効くとも言えない。
+
+#### v1.0: 断片化を直したあとの実測（2026-12-20、測定 PC）
+- `defrag C: /X /U /V` を 2 時間半ほど動かすと、24 GiB のファイルを置いたときの断片の見込みは 25.6 万 → 4.4 万個に減った。取得した v2 パックは **15,058 個**（以前は 379,848）。
+- 1 MiB のランダム読みは 292〜381 → 約 650 MiB/s。SSD 待ちは 1 MiB あたり 1.5〜1.9 → 約 0.83 ms。1 MiB 単位の上限は 4 並列で約 760 MiB/s。
+- 1 トークンの内訳（キャッシュ 900 MiB 固定、2 文章 × 48 トークン）: 4.60 / 4.88 tok/s。SSD 待ち 98〜107 ms（115〜129 MiB）、GPU 待ち 52、MoE の残り 43〜45、lm_head 8。
+- 6 問 × 64 トークン（既定 / 900 MiB 固定を交互に 2 回ずつ）: 中央値 4.0・4.3 / 4.2・4.0 tok/s。**断片化していたときの 4.22 / 4.47 から速くなっていない**（空きメモリが違い、新旧を交互には測れていない）。
+  llama.cpp の 2.60 / 2.27 に対して約 1.7 倍で、目標の 5.3 tok/s と 2 倍には届かない。GPU・CPU の計算をゼロにしても SSD の読みだけで約 160 ms かかり、読む量を減らさない限り大きくは伸びない。
+- ctest を 4 並列で動かすと、OS が示す GPU メモリの予算（`heapBudget`）が約 1 GiB まで縮み、`logits_*` の 6 件が `assert_vram_budget` で止まった。1 件ずつなら全部通る。
+  使う人の PC でも同じことが起きうるので、内蔵 GPU では警告だけにした。直したあとは 4 並列で 32 件とも通る
+  （実際に予算を超えたテストが 8 件あり、ロジットの照合も合格）。`fused_iq2_gemv` が、予算を小さく見せかけて両方の動作を確かめる。
+
 ### Phase 3（速度）
 - [x] エキスパートの SSD 読みを減らす（下記「SSD 読みの削減」）: 156 → 78 MiB / トークン
 - [x] Prompt Lookup による投機的デコード、状態の巻き戻し
@@ -534,7 +599,8 @@ llama.cpp b13435（Vulkan 版）+ `unsloth/Qwen4-35B-A3B-GGUF` UD-IQ2_XXS（21.8
 - [x] 適応メモリ制御、待ち方の改善（上記「v2: 速度とメモリの適応」）
 - [ ] llama.cpp の 2 倍（今は約 1.8 倍）
 - [ ] MTP による推測
-- [ ] `.sub4` へのトークナイザの埋め込み、tools 対応
+- [x] `tools` 対応、チャット画面、`sub4 run`（上記「v1.0」）
+- [ ] `.sub4` へのトークナイザの埋め込み
 - [ ] 8GB 実機での tok/s・VRAM/RAM 実測の継続ベンチ
 
 ---
@@ -568,14 +634,15 @@ ctest の中身:
 | `logits_*` | エンジンの全位置のロジットとマルチターン貪欲生成を PyTorch と比較。バッチの区切りを変えた再実行、巻き戻し、投機あり / なしの一致も確認 |
 | `split_moe_tight_budgets` | 極小の VRAM / RAM 予算で、ピン / LFU / RAM / ディスクの全経路と追い出しを通す |
 | `moe_repro_*` | キャッシュの大きさを変えて（`resized` は実行中にも変えて）2 回実行し、全ロジットがビット単位で一致 |
-| `make_tokenizer_refs` / `tokenizer_vs_hf` | トークナイザとチャット形式を HF と比較（`models/tokenizer.json` と `chat_template.jinja` がなければ SKIP） |
+| `hub_download` | `sub4 run` のダウンロードを、手元の偽サーバーで確かめる（再開、破損、圧縮フォルダなど） |
+| `make_tokenizer_refs` / `tokenizer_vs_hf` | トークナイザ、チャット形式（`tools` を含む）を HF と比較し、関数呼び出しの解析を全部の区切り方で確かめる（`models/tokenizer.json` と `chat_template.jinja` がなければ SKIP） |
 | `logits_top_p` | 動的 Top-K を、同じ枝刈りを入れた PyTorch と比較 |
 | `logits_negative_control` | 別の重みの参照と比べて FAIL になることを確かめる |
 
 `logits_*` には参照用の venv が要る。一度だけ `./packer/setup_ref_env.ps1 <ビルドディレクトリ>` を実行してから configure し直す。
 
 ### 公開（GitHub と Hugging Face）
-- リポジトリは GitHub・Hugging Face とも `ppkk12/sub4`。README に書いているのは `hf download ppkk12/sub4 ...` の 1 か所だけ。
+- リポジトリは GitHub・Hugging Face とも `ppkk12/sub4`。README とモデルカードでは `sub4 run ppkk12/sub4` として案内している。
 - Hugging Face へは `hub/upload.ps1` で上げる（`model.sub4`、`tokenizer.json`、`LICENSE`、`hub/MODEL_CARD.md` から作る README）。
   先に `hf auth login`（書き込み権限のトークン）。`-DryRun` でアップロード以外を確かめられる。中断したら同じコマンドで再開する。
   ```powershell

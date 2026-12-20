@@ -29,6 +29,49 @@ def texts() -> list[str]:
     return out
 
 
+def tool_chats(hf) -> list[dict]:
+    """Chats with tools. The template defines the text; the ids follow the model's encoding_qwen4.py, which tokenizes
+    the pieces below one by one (a flat string would merge characters across their borders)."""
+    tools = [{"type": "function", "function": {"name": "get_weather", "description": "天気を返す \"now\"", "parameters": {
+                  "type": "object", "properties": {"city": {"type": "string", "description": "a\nb\t\u0001é/"}, "days": {"type": "integer", "default": 3},
+                                                   "scale": {"type": "number", "minimum": 0.5, "maximum": 1e20, "default": 1.0, "step": 1e-7}}, "required": ["city"]}}},
+             {"function": {"name": "bash", "strict": False, "parameters": {"type": "object", "properties": {}, "x": [], "y": None}}, "type": "function"}]
+    args = {"city": "東京 <b>", "days": 2, "list": [1, "二", {"k": 1.50}], "text": "line 1\n\nline 3\n", "on": True, "none": None}
+    chat = [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "Weather?"},
+            {"role": "assistant", "content": "Let me look. ", "reasoning_content": "use the tool",
+             "tool_calls": [{"id": "a", "type": "function", "function": {"name": "get_weather", "arguments": args}},
+                            {"id": "b", "type": "function", "function": {"name": "bash", "arguments": {}}}]},
+            {"role": "tool", "tool_call_id": "b", "content": "second."}, {"role": "tool", "tool_call_id": "a", "content": "{\"t\": 21}"},
+            {"role": "user", "content": "Thanks"}]
+    dump = lambda v: v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)  # noqa: E731
+    call = lambda c: ["<tool_call>", "\n", "<function=" + c["name"] + ">\n" + "".join(  # noqa: E731
+        f"<parameter={k}>\n{dump(v)}\n</parameter>\n" for k, v in c["arguments"].items()) + "</function>\n", "</tool_call>"]
+    out = []
+    for think, effort in ((True, "high"), (False, "off")):
+        p = ["<|im_start|>", f"system\nReasoning effort is set to {effort}.", "\n\n",
+             "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within "
+             "<tools></tools> XML tags:\n<tools>\n"]
+        for t in tools:
+            p += [json.dumps(t, ensure_ascii=False), "\n"]
+        p += ["</tools>\n\nIf you choose to call a function, use exactly this format:\n", "<tool_call>", "\n",
+              "<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n", "</tool_call>", "<|im_end|>", "\n",
+              "<|im_start|>", "system\n", "Be brief.", "<|im_end|>", "\n", "<|im_start|>", "user\n", "Weather?", "<|im_end|>", "\n",
+              "<|im_start|>", "assistant\n", "<think>", "use the tool", "</think>", "Let me look."]
+        for c in chat[2]["tool_calls"]:
+            p += call(c["function"])
+        p += ["<|im_end|>", "\n"]
+        for text in ("{\"t\": 21}", "second."):  # in the order of the calls
+            p += ["<|im_start|>", "tool\n", text, "\n", "<|im_end|>", "\n"]
+        p += ["<|im_start|>", "user\n", "Thanks", "<|im_end|>", "\n", "<|im_start|>", "assistant\n", "<think>"] + ([] if think else ["</think>"])
+        flat = hf.apply_chat_template(chat, tools=tools, add_generation_prompt=True, enable_thinking=think, tokenize=False)
+        assert "".join(p) == flat, "the pieces do not add up to the template's text"
+        sent = json.loads(json.dumps(chat))
+        for c in sent[2]["tool_calls"]:
+            c["function"]["arguments"] = json.dumps(c["function"]["arguments"])
+        out.append({"messages": sent, "tools": tools, "thinking": think, "ids": [i for s in p for i in hf.encode(s, add_special_tokens=False)]})
+    return out
+
+
 def main(model_dir: str, dst: str) -> int:
     try:
         import transformers
@@ -58,6 +101,7 @@ def main(model_dir: str, dst: str) -> int:
              [u([{"type": "text", "text": "part one, "}, {"type": "text", "text": "part two"}])]]
     out = [{"messages": c, "thinking": th, "ids": hf.apply_chat_template(c, add_generation_prompt=True, enable_thinking=th, tokenize=True, return_dict=True)["input_ids"]}
            for c in chats for th in (True, False)]
+    out += tool_chats(hf)
     json.dump(out, open(dst + ".chat.json", "w", encoding="utf-8"), ensure_ascii=False)
     print(f"{len(cases)} texts, {len(out)} chats")
     return 0

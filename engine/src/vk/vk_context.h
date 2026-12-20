@@ -4,6 +4,8 @@
 // default) *and* checked against the VK_EXT_memory_budget heap budget before it is made. Allocations
 // that would exceed either are refused, so WDDM never gets the chance to silently demote Sub4's memory
 // to Shared GPU Memory. There is no fallback to host memory for DEVICE_LOCAL requests.
+// On an integrated GPU all of it is system RAM anyway and the OS budget shrinks whenever other programs use the GPU,
+// so going over the OS budget only prints a warning there. The Sub4 limit is enforced on every device.
 #pragma once
 #include <cstdint>
 #include <functional>
@@ -21,6 +23,7 @@ struct ContextOptions {
   uint64_t vram_limit = kVramBudgetBytes;
   bool     scale_to_device = false;    // discrete GPU: raise vram_limit to the OS budget minus a margin
   bool     abort_on_budget_violation = false;  // engine runtime sets true; tests probe the refusal
+  uint64_t os_budget_for_test = 0;     // not 0: pretend the OS budget of every heap is this small
 };
 
 // HostStaging: CPU writes, GPU reads. HostReadback: GPU writes, CPU reads (prefers HOST_CACHED).
@@ -71,7 +74,7 @@ class Context {
   // Records with `rec` into a one-shot command buffer on the compute queue, submits and waits.
   bool run(const std::function<void(VkCommandBuffer)>& rec, std::string* err);
 
-  // Aborts if Sub4 holds more than the VRAM limit, or any DEVICE_LOCAL heap is over its OS budget.
+  // Aborts if Sub4 holds more than the VRAM limit, or (discrete GPUs) a DEVICE_LOCAL heap is over its OS budget.
   void assert_vram_budget(const char* where) const;
 
   std::vector<HeapBudget> heap_budgets() const;
@@ -99,6 +102,7 @@ class Context {
 
  private:
   int  find_type(uint32_t bits, VkMemoryPropertyFlags need, VkMemoryPropertyFlags avoid, bool want_device_heap) const;
+  void warn_os_budget(const std::string& why) const;  // integrated GPUs, once per context
   bool check_budget(uint32_t heap, VkDeviceSize size, std::string* err) const;
 
   ContextOptions                   opt_;
@@ -115,6 +119,7 @@ class Context {
   VkCommandPool                    pool_ = VK_NULL_HANDLE;
   VkFence                          fence_ = VK_NULL_HANDLE;
   uint64_t                         vram_used_ = 0, vram_peak_ = 0;
+  mutable bool                     os_budget_warned_ = false;
 };
 
 }  // namespace sub4::vk

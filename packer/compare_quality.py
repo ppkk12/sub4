@@ -15,6 +15,8 @@ every dense nn.Linear is measured here on --n-cal chunks of 2,048 calibration to
   modal run packer/compare_quality.py --emit g_dense,g_gdn8_head8 --engine-ids ids.json --out DIR   # also save the chunks GPTQ wrote
   modal run packer/compare_quality.py::patch --emit g_dense --base model-v3.sub4 --out model-v2.sub4   # and pack them
 
+  modal run packer/compare_quality.py --edge --engine-ids ids.json --out DIR   # which cold experts deserve 3 bits (see upgrade())
+
 ids.json: {"name": [[token ids], ...]}. For these texts DIR/<variant>_<name><i>.bin is written in the format of
 `sub4 score --save`, so the engine can be compared with the original: sub4 score ... --base DIR/ref_en0.bin
 The quantizers here are GPU versions of quants.py (checked against it) plus better searches for the same formats.
@@ -336,8 +338,8 @@ def texts(per_lang: int, n_tok: int) -> dict:
     return out
 
 
-@app.function(gpu="H200", volumes={VOL: volume}, timeout=4 * 3600, memory=180224, cpu=8)
-def compare(docs: dict, engine_docs: dict, only: list[str], n_cal: int = 128, emit: str = "") -> dict:
+@app.function(gpu="H200", volumes={VOL: volume}, timeout=4 * 3600, memory=250000, cpu=8)
+def compare(docs: dict, engine_docs: dict, only: list[str], n_cal: int = 128, emit: str = "", pick_docs: dict | None = None) -> dict:
     import numpy as np
     import torch
     import transformers
@@ -376,8 +378,12 @@ def compare(docs: dict, engine_docs: dict, only: list[str], n_cal: int = 128, em
     tmap, dense, ple, experts, group = TensorMap(), [], [], {}, {}
     sets = {"dense": DENSE_VARIANTS, "pack": PACK_VARIANTS, "gptq": GPTQ_VARIANTS}
     plan = sets[only[0]] if len(only) == 1 and only[0] in sets else {k: x for k, x in VARIANTS.items() if not only or k in only}
-    if emit:
+    edge = pick_docs is not None
+    if edge:
+        plan = {"g_dense": GPTQ_VARIANTS["g_dense"]}
+    elif emit:
         plan = {k: GPTQ_VARIANTS[k] for k in ("mix_all_h", *emit.split(","))}
+    alt, ablob = {}, {}  # edge: the cold experts of each layer in Q3_0 (expert ids, {part: values}) and their chunks
     pname, blob, dblob = {}, {}, {}  # parameter names; chunk name -> bytes GPTQ wrote (experts, dense tensors)
     for n, p in model.named_parameters():
         pname[id(p)] = n
@@ -508,7 +514,7 @@ def compare(docs: dict, engine_docs: dict, only: list[str], n_cal: int = 128, em
                 _, cols = dense_rows_cols(tuple(p.shape))
                 P, O = p.view(-1, cols), o.view(-1, cols)
                 step = (1 << 28) // cols
-                sink = [] if emit else None
+                sink = [] if emit or edge else None
                 for a in range(0, P.shape[0], step):
                     x = O[a:a + step].cuda().float()[None]
                     if has_g(kind) and id(p) in dH:
@@ -536,15 +542,22 @@ def compare(docs: dict, engine_docs: dict, only: list[str], n_cal: int = 128, em
                             jobs = [("down", o, Hd)] if part == "down" else [(nm, x, Hg) for nm, x in zip(("gate", "up"), o.chunk(2, 1))]
                             out = []
                             for nm, x, Hx in jobs:
-                                sink = [] if emit else None
+                                sink = [] if emit or edge else None
                                 out.append(gptq_kind(x, Hx[ic], n[ic], kind, sink))
-                                if emit:
+                                if emit or edge:
                                     blob.update({f"L{l}.E{int(e)}.{nm}": b for e, b in zip(ix, sink)})
                             q = torch.cat(out, 1)
                             e = err.setdefault(("hot", "mid", "cold")[t] + " " + part, [0.0, 0.0])
                             e[0] += float(((q - o) ** 2).sum())
                             e[1] += float((o ** 2).sum())
                             p[ic] = q.to(p.dtype)
+                            if edge and t == 2:
+                                out = []
+                                for nm, x, Hx in jobs:
+                                    sink = []
+                                    out.append(gptq_kind(x, Hx[ic], n[ic], "q3+s+h", sink))
+                                    ablob.update({f"L{l}.E{int(e)}.{nm}": b for e, b in zip(ix, sink)})
+                                alt.setdefault(l, (ids, {}))[1].setdefault(part, []).append(torch.cat(out, 1).to(p.dtype).cpu())
             log(f"GPTQ layers {g0}-{layers[-1]} done, tokens per expert median {float(acc[g0][2].median()):.0f}")
             del acc
             torch.cuda.empty_cache()
@@ -601,7 +614,7 @@ def compare(docs: dict, engine_docs: dict, only: list[str], n_cal: int = 128, em
             out[g] = res
         return out
 
-    def summary(out):
+    def summary(out, docs=docs):
         s = {}
         for g in [*out, "all"]:
             rows = [(r, b) for gg in out if g in (gg, "all") for r, b in zip(out[gg], ref[id(docs)][gg])]
@@ -635,6 +648,26 @@ def compare(docs: dict, engine_docs: dict, only: list[str], n_cal: int = 128, em
                 bad.append([q, a])
         return dict(right=len(FACTS) - len(bad), of=len(FACTS), wrong=bad)
 
+    def upgrade(chosen, score_docs, extra=False):
+        """Scores the model with the chosen cold experts ([L, E] mask) in Q3_0 instead of IQ2_P, then puts them back."""
+        saved = []
+        for l in np.flatnonzero(chosen.any(1)):
+            ids, parts = alt[int(l)]
+            sel = np.flatnonzero(chosen[l][ids])
+            ix = torch.from_numpy(ids[sel]).cuda()
+            for part, p in experts[int(l)].items():
+                saved.append((p, ix, p[ix].cpu()))
+                p[ix] = torch.cat(parts[part])[torch.from_numpy(sel)].cuda()
+        r = dict(scores=summary(run(score_docs, 4), score_docs))
+        if extra:
+            r |= dict(facts=facts(), talk=talk())
+        for p, ix, o in saved:
+            p[ix] = o.cuda()
+        hit = float(stats.counts[chosen].sum() / stats.counts.sum())
+        per = 3 * 512 * 2048 * (BPW["q3"] - BPW["iq2"]) / 8 / 2**20
+        return r | dict(experts=int(chosen.sum()), gib=round(int(chosen.sum()) * per / 1024, 3), share_of_routings=round(hit, 4),
+                        mib_per_routing=round(sum(s * BPW[k] for s, k in zip(share, ("q4", "q3", "iq2"))) * 3 / 8 + hit * per, 3))
+
     def pack_rows(out):
         b = {}
         for g, d in out.items():
@@ -649,12 +682,14 @@ def compare(docs: dict, engine_docs: dict, only: list[str], n_cal: int = 128, em
 
     ref, result, bins = None, {}, {}
     base = {id(docs): run(docs, 4), id(engine_docs): run(engine_docs, 4)}
+    if edge:
+        base[id(pick_docs)] = run(pick_docs, 4)
     pr = run(probe, 1)
     ref = base
     ref[id(probe)] = pr
     bins["ref"] = pack_rows(base[id(engine_docs)])
     result["ref"] = dict(scores=summary(run(docs, 4)), talk=talk(), divide=[round(float(pr["probe"][0][0][i]), 3) for i in second])
-    if emit:
+    if emit or edge:
         result["ref"]["facts"] = facts()
     log("ref", json.dumps(result["ref"], ensure_ascii=False))
     result["noise"] = dict(scores=summary(run(docs, 1)))  # same weights, other batch size: the BF16 rounding floor
@@ -684,9 +719,45 @@ def compare(docs: dict, engine_docs: dict, only: list[str], n_cal: int = 128, em
                 log(f"{name}: wrote {len(index)} chunks, {at / 2**30:.2f} GiB of GPTQ payload")
         result[name] = r
         log(name, f"(quantize {t2 - t1:.0f}s)", json.dumps(r, ensure_ascii=False))
-        with open(f"{VOL}/calib/quality{"_emit" if emit else "_" + only[0] if len(only) == 1 and only[0] in sets else ""}.json", "w") as f:
+        with open(f"{VOL}/calib/quality{"_edge" if edge else "_emit" if emit else "_" + only[0] if len(only) == 1 and only[0] in sets else ""}.json", "w") as f:
             json.dump(result, f, ensure_ascii=False)
         volume.commit()
+    if edge:
+        def save():
+            json.dump(result, open(f"{VOL}/calib/quality_edge.json", "w"), ensure_ascii=False)
+            volume.commit()
+        for nm, parts in (("edge_base", {**blob, **dblob}), ("edge_q3", ablob)):
+            at, index = 0, {}
+            with open(f"{VOL}/out/gptq-{nm}.bin", "wb") as f:
+                for k, b in parts.items():
+                    index[k] = [at, len(b)]
+                    at += f.write(b)
+            json.dump(index, open(f"{VOL}/out/gptq-{nm}.json", "w"))
+            log(f"{nm}: {len(index)} chunks, {at / 2**30:.2f} GiB")
+        volume.commit()
+        cold = tier == 2
+
+        def layers_mask(ls):
+            m = np.zeros((L, E), bool)
+            m[list(ls)] = True
+            return m & cold
+        # One layer at a time, on texts that are used for nothing else, so that the choice below is not fitted to the test.
+        none = summary(run(pick_docs, 4), pick_docs)["all"]
+        scan = {l: upgrade(layers_mask([l]), pick_docs) for l in range(L)}
+        gain = {l: none["kl"] - x["scores"]["all"]["kl"] for l, x in scan.items()}
+        rank = sorted(gain, key=lambda l: -gain[l])
+        result["scan"] = dict(none=none, kl_gain=gain, dnll={l: x["scores"]["all"]["dnll"] for l, x in scan.items()}, rank=rank)
+        log("scan", json.dumps(result["scan"]))
+        save()
+        by_score = np.full((L, E), False)
+        for le in order[n_hot + n_mid:][:int(layers_mask([0, 1, 2, 37, 38, 39]).sum())]:
+            by_score[le] = True
+        sets_ = {"none": layers_mask([]), "edge6": layers_mask([0, 1, 2, 37, 38, 39]), "first6": layers_mask(range(6)), "last6": layers_mask(range(34, 40)),
+                 "best6": layers_mask(rank[:6]), "best7": layers_mask(rank[:7]), "important6": by_score, "best13": layers_mask(rank[:13]), "all": cold}
+        for k, m in sets_.items():
+            result[k] = upgrade(m, docs, extra=True)
+            log(k, json.dumps(result[k], ensure_ascii=False))
+            save()
     return dict(result=result, bins=bins)
 
 
@@ -762,10 +833,12 @@ def patch(emit: str, base: str, out: str) -> str:
 
 @app.local_entrypoint()
 def main(engine_ids: str = "", out: str = ".", per_lang: int = 16, n_tok: int = 1024, only: str = "", n_cal: int = 128,
-         emit: str = ""):
+         emit: str = "", edge: bool = False):
     eng = json.load(open(engine_ids, encoding="utf-8")) if engine_ids else {}
-    docs = texts.remote(per_lang, n_tok)
-    r = compare.remote(docs, eng, [x for x in only.split(",") if x], n_cal, emit)
+    docs = texts.remote(per_lang * (1 + edge), n_tok)
+    pick = {k: v[per_lang:] for k, v in docs.items()} if edge else None
+    docs = {k: v[:per_lang] for k, v in docs.items()}
+    r = compare.remote(docs, eng, [x for x in only.split(",") if x], n_cal, emit, pick)
     os.makedirs(out, exist_ok=True)
     json.dump(r["result"], open(os.path.join(out, "quality.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)
     for v, d in r["bins"].items():

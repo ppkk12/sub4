@@ -1,4 +1,5 @@
 // sub4 CLI.
+//   sub4 run   OWNER/REPO                                download a model from Hugging Face, then open the chat page
 //   sub4 chat  MODEL.sub4                                interactive chat
 //   sub4 serve MODEL.sub4 [--port 8080]                  OpenAI-compatible API on 127.0.0.1
 //   sub4 gen   MODEL.sub4 --ids 1,2,3 | --prompt TEXT    greedy continuation, with timings
@@ -19,12 +20,14 @@
 
 #include "format/sub4_reader.h"
 #ifdef SUB4_WITH_VULKAN
+#include "io/hub.h"
 #include "io/job_limits.h"
 #include "model/engine.h"
 #include "model/generate.h"
 #include "server/server.h"
 #include "text/chat_format.h"
 #include <windows.h>
+#include <shlobj.h>
 #include "vk/vk_context.h"
 #endif
 
@@ -281,7 +284,7 @@ bool read_line(std::string& s) {
   return true;
 }
 
-int cmd_chat(int argc, char** argv, bool server) {
+int cmd_chat(int argc, char** argv, bool server, bool browser = false) {
   Args a;
   if (const int x = a.parse(argc, argv)) return x;
   if (a.port < 1 || a.port > 65535) { std::fprintf(stderr, "bad --port\n"); return 2; }
@@ -303,6 +306,7 @@ int cmd_chat(int argc, char** argv, bool server) {
       so.sampling = a.sampling;
       so.thinking = a.thinking;
       so.max_draft = a.draft;
+      so.open_browser = browser;
       return sub4::serve(e, fmt, so);
     }
     std::printf("%s\nType a message. /reset starts over, /exit ends.\n", e.memory_report().c_str());
@@ -346,6 +350,71 @@ int cmd_chat(int argc, char** argv, bool server) {
     std::fprintf(stderr, "error: %s\n", ex.what());
     return 1;
   }
+}
+
+std::string utf8(const std::wstring& w) {
+  std::string s(w.size() * 3, '\0');
+  s.resize(size_t(WideCharToMultiByte(CP_UTF8, 0, w.data(), int(w.size()), s.data(), int(s.size()), nullptr, nullptr)));
+  return s;
+}
+
+// Everything from an empty folder to a conversation. The model goes to "models" next to sub4.exe.
+int cmd_run(int argc, char** argv) {
+  const std::string repo = argv[2];
+  const size_t cut = repo.find('/');
+  if (cut == std::string::npos || !cut || cut + 1 == repo.size() || repo[0] == '.' || repo[cut + 1] == '.' ||
+      repo.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-", 0) != cut || repo.find('/', cut + 1) != std::string::npos ||
+      repo.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-/") != std::string::npos) {
+    std::fprintf(stderr, "%s is not a Hugging Face repository (owner/name)\n", repo.c_str());
+    return 2;
+  }
+  bool only = false, chat = false, browser = true;
+  std::wstring dir;
+  std::vector<char*> rest;  // options of chat and serve
+  for (int i = 3; i < argc; ++i) {
+    const std::string a = argv[i];
+    if (a == "--download-only") only = true;
+    else if (a == "--chat") chat = true;
+    else if (a == "--no-browser") browser = false;
+    else if (a == "--dir" && i + 1 < argc) dir = sub4::io::widen(argv[++i]);
+    else rest.push_back(argv[i]);
+  }
+  std::string model;
+  std::vector<char*> args = {argv[0], argv[1], nullptr};
+  args.insert(args.end(), rest.begin(), rest.end());
+  if (Args t; const int x = t.parse(int(args.size()), args.data())) return x;  // before a long download
+  wchar_t full[32768];
+  if (dir.empty()) {
+    const DWORD n = GetModuleFileNameW(nullptr, full, 32768);
+    dir = std::wstring(full, n);
+    dir = dir.substr(0, dir.find_last_of(L'\\')) + L"\\models";
+  }
+  if (!GetFullPathNameW(dir.c_str(), 32768, full, nullptr)) return 2;
+  dir = full;
+  if (const int e = SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr); e && e != ERROR_ALREADY_EXISTS && e != ERROR_FILE_EXISTS) {
+    std::fprintf(stderr, "error: cannot create %s; choose another folder with --dir\n", utf8(dir).c_str());
+    return 1;
+  }
+  std::printf("model folder: %s\n", utf8(dir).c_str());
+  SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);  // no sleep during the download
+  for (const char* f : {"tokenizer.json", "model.sub4"}) {
+    std::string err;
+    if (!sub4::io::hub_fetch(repo, f, dir, &err)) { std::fprintf(stderr, "error: %s\n", err.c_str()); return 1; }
+    if (!err.empty()) std::printf("note: could not look for a newer %s (%s)\n", f, err.c_str());
+  }
+  SetThreadExecutionState(ES_CONTINUOUS);
+  const std::wstring path = dir + L"\\model.sub4";
+  WIN32_FILE_ATTRIBUTE_DATA fa{};
+  GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fa);
+  const uint64_t bytes = uint64_t(fa.nFileSizeHigh) << 32 | fa.nFileSizeLow, pieces = sub4::io::file_extents(path);
+  if (sub4::io::badly_fragmented(pieces, bytes))
+    std::printf("warning: model.sub4 is scattered over %llu places on the disk, which can make answers several times slower.\n"
+                "         In a terminal opened as administrator, \"defrag %c: /X\" gathers free space; then delete model.sub4 and run this again.\n",
+                static_cast<unsigned long long>(pieces), static_cast<char>(dir[0] < 128 ? dir[0] : '?'));
+  if (only) return 0;
+  model = utf8(path);
+  args[2] = model.data();
+  return cmd_chat(int(args.size()), args.data(), !chat, browser);
 }
 
 int cmd_gen(int argc, char** argv) {
@@ -433,9 +502,11 @@ int cmd_gen(int argc, char** argv) {
 
 int main(int argc, char** argv) {
   SetConsoleOutputCP(CP_UTF8);
+  if (argc == 2 && std::string(argv[1]) == "--version") { std::printf("sub4 %s\n", SUB4_RELEASE); return 0; }
   if (argc >= 3 && std::string(argv[1]) == "info") return cmd_info(argv[2]);
 #ifdef SUB4_WITH_VULKAN
   if (argc >= 3 && (std::string(argv[1]) == "gen" || std::string(argv[1]) == "score")) return cmd_gen(argc, argv);
+  if (argc >= 3 && std::string(argv[1]) == "run") return cmd_run(argc, argv);
   if (argc >= 3 && std::string(argv[1]) == "chat") return cmd_chat(argc, argv, false);
   if (argc >= 3 && std::string(argv[1]) == "serve") return cmd_chat(argc, argv, true);
   if (argc >= 4 && std::string(argv[1]) == "stepcost") return cmd_stepcost(argv[2], argv[3]);
@@ -450,8 +521,9 @@ int main(int argc, char** argv) {
     return 0;
   }
 #endif
-  std::printf("usage: sub4 chat MODEL.sub4 [--system TEXT] [--no-think] [--temp T] [--top-p P] [--top-k K] [--seed N] [-n MAX] [options]\n"
-              "       sub4 serve MODEL.sub4 [--port 8080] [--no-think] [--temp T] [options]   OpenAI-compatible API on 127.0.0.1\n"
+  std::printf("usage: sub4 run OWNER/REPO [--dir FOLDER] [--chat] [--no-browser] [--download-only] [options]   download from Hugging Face and start\n"
+              "       sub4 chat MODEL.sub4 [--system TEXT] [--no-think] [--temp T] [--top-p P] [--top-k K] [--seed N] [-n MAX] [options]\n"
+              "       sub4 serve MODEL.sub4 [--port 8080] [--no-think] [--temp T] [options]   chat page and OpenAI-compatible API on 127.0.0.1\n"
               "       (both read tokenizer.json next to the model, or --tokenizer FILE)\n"
               "       sub4 info MODEL.sub4 | sub4 devices\n"
               "       sub4 score MODEL.sub4 --ids 1,2,3 [--save FILE] [--base FILE] [gen options]   perplexity of a text\n"
